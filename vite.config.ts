@@ -13,6 +13,10 @@ import { defineConfig } from "@lovable.dev/vite-tanstack-config";
 import { liveVoiceDev } from "./live-vite-plugin";
 
 // Override stale container Supabase env vars (e.g., *.lovable.cloud) with project .env / .env.local values
+const staleLovableCloud =
+  Boolean(process.env["VITE_SUPABASE_URL"]?.includes("lovable.cloud")) ||
+  Boolean(process.env["SUPABASE_URL"]?.includes("lovable.cloud"));
+
 for (const file of [".env", ".env.local"]) {
   const fullPath = path.resolve(process.cwd(), file);
   if (!existsSync(fullPath)) continue;
@@ -22,14 +26,17 @@ for (const file of [".env", ".env.local"]) {
     const eq = trimmed.indexOf("=");
     if (eq <= 0) continue;
     const key = trimmed.slice(0, eq).trim();
-    const val = trimmed.slice(eq + 1).trim().replace(/^(['"])(.*)\1$/, "$2");
+    const val = trimmed
+      .slice(eq + 1)
+      .trim()
+      .replace(/^(['"])(.*)\1$/, "$2");
     if (
       key === "VITE_SUPABASE_URL" ||
       key === "VITE_SUPABASE_PUBLISHABLE_KEY" ||
       key === "SUPABASE_URL" ||
       key === "SUPABASE_PUBLISHABLE_KEY"
     ) {
-      if (!process.env[key] || process.env["VITE_SUPABASE_URL"]?.includes("lovable.cloud") || process.env["SUPABASE_URL"]?.includes("lovable.cloud")) {
+      if (!process.env[key] || staleLovableCloud) {
         process.env[key] = val;
       }
     }
@@ -37,12 +44,37 @@ for (const file of [".env", ".env.local"]) {
 }
 
 export default defineConfig({
+  hmrGate: false,
   vite: {
     plugins: [liveVoiceDev()],
+    build: {
+      sourcemap: false,
+    },
+    worker: {
+      format: "es",
+    },
+    optimizeDeps: {
+      entries: ["src/router.tsx", "src/routes/**/*.tsx"],
+      holdUntilCrawlEnd: false,
+    },
     server: {
       host: "0.0.0.0",
       port: 3000,
+      strictPort: true,
       allowedHosts: true,
+      hmr: false,
+      watch: {
+        ignored: [
+          "**/.aistudio/**",
+          "**/.output/**",
+          "**/dist/**",
+          "**/.playwright-cli/**",
+          "**/electron/**",
+          "**/supabase/**",
+          "**/drizzle/**",
+          "**/scripts/**",
+        ],
+      },
     },
   },
   nitro: {

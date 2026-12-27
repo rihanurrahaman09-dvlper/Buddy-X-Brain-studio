@@ -30,7 +30,7 @@ export function getGeminiClient(): GoogleGenAI {
   return _ai;
 }
 
-// Live API (BidiGenerateContent) requires v1beta on @google/genai >= 3.0.0.
+// Live API (BidiGenerateContent) & TTS models require v1beta on @google/genai >= 3.0.0.
 let _liveAi: GoogleGenAI | undefined;
 let _liveAiKey: string | undefined;
 export function getGeminiLiveClient(): GoogleGenAI {
@@ -48,6 +48,25 @@ export function getGeminiLiveClient(): GoogleGenAI {
     _liveAiKey = key;
   }
   return _liveAi;
+}
+
+let _ttsAi: GoogleGenAI | undefined;
+let _ttsAiKey: string | undefined;
+export function getGeminiTtsClient(): GoogleGenAI {
+  const key = requireGeminiApiKey();
+  if (!_ttsAi || _ttsAiKey !== key) {
+    _ttsAi = new GoogleGenAI({
+      apiKey: key,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+    _ttsAiKey = key;
+  }
+  return _ttsAi;
 }
 
 export function extractErrorStatus(error: unknown): number | undefined {
@@ -81,6 +100,16 @@ export function isRateLimitError(error: unknown): boolean {
     message.includes("429") ||
     /rate.?limit|quota/i.test(message)
   );
+}
+
+let googleSearchCooldownUntil = 0;
+
+export function isGoogleSearchOnCooldown(): boolean {
+  return Date.now() < googleSearchCooldownUntil;
+}
+
+export function markGoogleSearchRateLimited(durationMs = 5 * 60_000): void {
+  googleSearchCooldownUntil = Date.now() + durationMs;
 }
 
 export function isRetryableGeminiError(error: unknown): boolean {

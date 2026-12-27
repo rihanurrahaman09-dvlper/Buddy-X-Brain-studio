@@ -1,5 +1,6 @@
 import "./lib/error-capture";
 
+import { handleBuddyChatHttpRequest } from "./lib/buddy-chat-api.server";
 import { consumeLastCapturedError } from "./lib/error-capture";
 import { renderErrorPage } from "./lib/error-page";
 import { handleLiveRequest } from "./lib/live-relay.server";
@@ -51,7 +52,9 @@ function isH3SwallowedErrorBody(body: string): boolean {
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
-      if (new URL(request.url).pathname === "/api/live") return handleLiveRequest(request);
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/api/live") return handleLiveRequest(request);
+      if (pathname === "/api/buddy-chat") return await handleBuddyChatHttpRequest(request);
       const handler = await getServerEntry();
       const response = await handler.fetch(request, env, ctx);
       return await normalizeCatastrophicSsrResponse(response);

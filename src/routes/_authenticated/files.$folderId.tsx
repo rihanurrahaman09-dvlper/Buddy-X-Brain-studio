@@ -2,25 +2,18 @@ import { useRef, useState } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
-import {
-  ArrowLeft,
-  Download,
-  FileUp,
-  FolderOpen,
-  Music,
-  Play,
-  Plus,
-  Trash2,
-  Volume2,
-} from "lucide-react";
+import { ArrowLeft, FileUp, FolderOpen, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
-import { MediaPlayer } from "@/components/MediaPlayer";
+import { LibraryCategoryTabs, LibraryItemCard } from "@/components/LibraryItemCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { downloadText, readAloud } from "@/components/WorkspacePanels";
-import { useBuddyVoice } from "@/contexts/LiveVoiceContext";
 import { supabase } from "@/integrations/supabase/client";
+import {
+  countLibraryCategories,
+  filterLibraryByCategory,
+  type LibraryCategory,
+} from "@/lib/media-library";
 import { saveLibraryItem } from "@/lib/workspace.functions";
 import { defaultSettings, safeMediaUrl, settingsSchema } from "@/lib/workspace";
 
@@ -34,13 +27,13 @@ function FolderDetailPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const save = useServerFn(saveLibraryItem);
-  const voiceCtx = useBuddyVoice();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [search, setSearch] = useState("");
+  const [category, setCategory] = useState<LibraryCategory>("all");
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState("");
-  const [kind, setKind] = useState<"note" | "video" | "music" | "link">("note");
+  const [kind, setKind] = useState<"note" | "video" | "music" | "link" | "pdf">("note");
   const [content, setContent] = useState("");
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -78,17 +71,23 @@ function FolderDetailPage() {
 
   const settings = workspace.data ?? defaultSettings;
   const folderName = folder.data?.name ?? "Folder";
+  const allItems = items.data ?? [];
+  const counts = countLibraryCategories(allItems);
+  const visibleItems = filterLibraryByCategory(allItems, category, search);
 
   function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    if (file.size > 1_000_000) {
-      toast.error("Please choose a file under 1 MB.");
+    if (file.size > 2_400_000) {
+      toast.error("Please choose a file under 2.4 MB.");
       return;
     }
+    const isImage =
+      file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name);
     const isAudio = file.type.startsWith("audio/");
     const isVideo = file.type.startsWith("video/");
+    const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
     const isText =
       file.type.startsWith("text/") || /\.(txt|md|csv|json|ts|tsx|js|py|html)$/i.test(file.name);
     const reader = new FileReader();
@@ -106,6 +105,16 @@ function FolderDetailPage() {
               url: "",
             },
           });
+        } else if (isImage) {
+          await save({
+            data: {
+              title: file.name,
+              folder: folderName,
+              kind: "image",
+              content: `Image file (${Math.round(file.size / 1024)} KB)`,
+              url: safeMediaUrl(raw),
+            },
+          });
         } else if (isAudio || isVideo) {
           await save({
             data: {
@@ -114,6 +123,16 @@ function FolderDetailPage() {
               kind: isAudio ? "music" : "video",
               content: "",
               url: raw,
+            },
+          });
+        } else if (isPdf) {
+          await save({
+            data: {
+              title: file.name,
+              folder: folderName,
+              kind: "note",
+              content: `PDF document (${Math.round(file.size / 1024)} KB)`,
+              url: safeMediaUrl(raw),
             },
           });
         } else {
@@ -173,6 +192,7 @@ function FolderDetailPage() {
             <input
               ref={fileInputRef}
               type="file"
+              accept="image/*,audio/*,video/*,application/pdf,.pdf,text/*,.md,.txt,.csv,.json"
               className="hidden"
               onChange={handleUpload}
               aria-label="Upload file to this folder"
@@ -202,8 +222,19 @@ function FolderDetailPage() {
               e.preventDefault();
               setBusy(true);
               try {
+                const dbKind = kind === "pdf" ? "link" : kind;
+                const finalTitle =
+                  kind === "pdf" && !title.toLowerCase().endsWith(".pdf")
+                    ? `${title.trim()}.pdf`
+                    : title;
                 await save({
-                  data: { title, folder: folderName, kind, content, url },
+                  data: {
+                    title: finalTitle,
+                    folder: folderName,
+                    kind: dbKind,
+                    content: kind === "pdf" ? "PDF document link" : content,
+                    url,
+                  },
                 });
                 await qc.invalidateQueries({ queryKey: ["library"] });
                 setAdding(false);
@@ -226,16 +257,26 @@ function FolderDetailPage() {
                 onChange={(e) => setTitle(e.target.value)}
               />
               <select
+                aria-label="Item type"
                 value={kind}
                 onChange={(e) => {
                   const v = e.target.value;
-                  if (v === "note" || v === "video" || v === "music" || v === "link") setKind(v);
+                  if (
+                    v === "note" ||
+                    v === "video" ||
+                    v === "music" ||
+                    v === "link" ||
+                    v === "pdf"
+                  ) {
+                    setKind(v);
+                  }
                 }}
                 className="h-9 rounded-md border bg-background px-2.5 text-sm"
               >
                 <option value="note">Note</option>
+                <option value="music">Audio / Music</option>
                 <option value="video">Video</option>
-                <option value="music">Music / Audio</option>
+                <option value="pdf">PDF Link</option>
                 <option value="link">Link</option>
               </select>
             </div>
@@ -250,7 +291,7 @@ function FolderDetailPage() {
             ) : (
               <Input
                 type="url"
-                placeholder="https://…"
+                placeholder={kind === "pdf" ? "https://…/document.pdf" : "https://…"}
                 required
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
@@ -262,92 +303,34 @@ function FolderDetailPage() {
           </form>
         )}
 
-        <Input
-          placeholder={`Search inside ${folderName}…`}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <LibraryCategoryTabs active={category} counts={counts} onChange={setCategory} />
+          <Input
+            className="max-w-xs"
+            placeholder={`Search inside ${folderName}…`}
+            aria-label={`Search inside ${folderName}`}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
 
         <div className="grid gap-4 md:grid-cols-2">
-          {(items.data ?? [])
-            .filter((i) => `${i.title} ${i.content}`.toLowerCase().includes(search.toLowerCase()))
-            .map((i) => (
-              <article key={i.id} className="space-y-3 rounded-2xl border bg-card/70 p-4">
-                <div className="flex items-start justify-between gap-2">
-                  <h2 className="min-w-0 break-words font-semibold">{i.title}</h2>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="size-7 shrink-0"
-                    aria-label={`Delete ${i.title}`}
-                    onClick={async () => {
-                      await supabase.from("library_items").delete().eq("id", i.id);
-                      void qc.invalidateQueries({ queryKey: ["library"] });
-                    }}
-                  >
-                    <Trash2 className="size-4 text-destructive" />
-                  </Button>
-                </div>
-                {i.kind === "note" ? (
-                  <>
-                    <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
-                      {i.content}
-                    </p>
-                    <div className="flex gap-1.5">
-                      <Button size="sm" variant="ghost" onClick={() => readAloud(i.content)}>
-                        <Volume2 className="size-3.5" /> Read
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => downloadText(`${i.title}.txt`, i.content)}
-                      >
-                        <Download className="size-3.5" /> Download
-                      </Button>
-                    </div>
-                  </>
-                ) : i.kind === "link" ? (
-                  <a
-                    href={safeMediaUrl(i.url)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="break-all text-sm text-primary underline"
-                  >
-                    {i.url}
-                  </a>
-                ) : (
-                  <div className="space-y-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        voiceCtx.setActiveMedia({
-                          query: i.title,
-                          media: i.kind === "music" ? "music" : "video",
-                          url: i.url,
-                        })
-                      }
-                    >
-                      {i.kind === "music" ? (
-                        <Music className="size-3.5" />
-                      ) : (
-                        <Play className="size-3.5" />
-                      )}
-                      Play in corner dock
-                    </Button>
-                    <MediaPlayer
-                      url={i.url}
-                      title={i.title}
-                      kind={i.kind === "music" ? "music" : "video"}
-                      large={settings.playerSize === "large"}
-                    />
-                  </div>
-                )}
-              </article>
-            ))}
-          {items.data?.length === 0 && (
+          {visibleItems.map((i) => (
+            <LibraryItemCard
+              key={i.id}
+              item={i}
+              large={settings.playerSize === "large"}
+              onDelete={async (id) => {
+                await supabase.from("library_items").delete().eq("id", id);
+                void qc.invalidateQueries({ queryKey: ["library"] });
+              }}
+            />
+          ))}
+          {visibleItems.length === 0 && (
             <p className="text-sm text-muted-foreground">
-              This folder is empty. Upload a file or add a note, audio, or video!
+              {allItems.length === 0
+                ? "This folder is empty. Upload a file or add a note, audio, video, or PDF!"
+                : `No ${category === "all" ? "" : `${category} `}items matching this filter.`}
             </p>
           )}
         </div>

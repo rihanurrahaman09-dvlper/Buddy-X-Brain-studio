@@ -19,7 +19,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { supabase } from "@/integrations/supabase/client";
-import { defaultSettings, settingsSchema } from "@/lib/workspace";
 
 export const Route = createFileRoute("/_authenticated/calendar")({
   head: () => ({ meta: [{ title: "Calendar & Alarms — BuddyX" }] }),
@@ -34,15 +33,6 @@ function CalendarPage() {
   const [due, setDue] = useState("");
   const [recurrence, setRecurrence] = useState<"once" | "daily" | "weekly">("once");
   const [saving, setSaving] = useState(false);
-
-  const workspace = useQuery({
-    queryKey: ["workspace"],
-    queryFn: async () => {
-      const r = await supabase.from("workspace_settings").select("settings").maybeSingle();
-      if (r.error) throw r.error;
-      return settingsSchema.parse(r.data?.settings ?? defaultSettings);
-    },
-  });
 
   const reminders = useQuery({
     queryKey: ["reminders"],
@@ -73,8 +63,6 @@ function CalendarPage() {
     return eachDayOfInterval({ start, end });
   }, [cursorMonth]);
 
-  const leadMinutes = workspace.data?.aiCalibration.alarmLeadMinutes ?? 0;
-
   async function addReminder(e: React.FormEvent) {
     e.preventDefault();
     const date = new Date(due);
@@ -97,66 +85,53 @@ function CalendarPage() {
     toast.success("Alarm set!");
   }
 
-  async function nudgeReminder(id: string, currentIso: string, minutesDelta: number) {
-    const nextIso = new Date(new Date(currentIso).getTime() + minutesDelta * 60_000).toISOString();
-    const r = await supabase.from("reminders").update({ due_at: nextIso }).eq("id", id);
-    if (r.error) toast.error("Could not reschedule alarm.");
-    else {
-      void qc.invalidateQueries({ queryKey: ["reminders"] });
-      toast.success("Alarm time updated.");
-    }
-  }
-
   async function deleteReminder(id: string) {
     const r = await supabase.from("reminders").delete().eq("id", id);
     if (r.error) toast.error("Could not delete alarm.");
     else {
       void qc.invalidateQueries({ queryKey: ["reminders"] });
-      toast.success("Alarm deleted.");
+      toast.success("Alarm removed.");
     }
   }
 
   const dayReminders = (reminders.data ?? []).filter((r) =>
     isSameDay(new Date(r.due_at), selectedDay),
   );
+  const filteredDayTasks = (dayTasks.data ?? []).filter((t) => t.day === selectedDayStr);
 
   return (
-    <div className="buddy-panel-enter flex min-h-0 flex-1 flex-col overflow-y-auto p-5 md:p-8">
-      <div className="mx-auto w-full max-w-6xl space-y-6">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
-          <div>
-            <h1 className="font-display text-2xl font-semibold">Calendar &amp; Alarms</h1>
-            <p className="text-sm text-muted-foreground">
-              Interactive schedule view, direct alarms, and calibrated lead timing.
-              {leadMinutes > 0 && ` (Calibrated: ${leadMinutes}m early buffer)`}
-            </p>
-          </div>
+    <div className="buddy-panel-enter flex min-h-0 flex-1 flex-col overflow-y-auto p-4 sm:p-6 md:p-8">
+      <div className="mx-auto w-full max-w-4xl space-y-5">
+        <header className="flex items-center justify-between gap-3 border-b pb-3">
+          <h1 className="font-display text-xl font-semibold sm:text-2xl">Calendar &amp; Alarms</h1>
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
+            className="h-8 text-xs"
             onClick={async () => {
               if (!("Notification" in window)) {
                 toast.error("Notifications are unavailable here.");
                 return;
               }
               const res = await Notification.requestPermission();
-              toast(res === "granted" ? "Browser notifications enabled" : "Permission not granted");
+              toast(res === "granted" ? "Notifications enabled" : "Permission not granted");
             }}
           >
-            <Bell className="size-4" /> Enable notifications
+            <Bell className="size-3.5" /> Alerts
           </Button>
         </header>
 
-        <div className="grid gap-6 lg:grid-cols-[1.2fr_1fr]">
-          <section className="rounded-2xl border bg-card/70 p-4 shadow-sm">
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="font-display text-lg font-semibold">
+        <div className="grid gap-5 lg:grid-cols-[1.15fr_1fr]">
+          <section className="space-y-4 rounded-2xl border bg-card/60 p-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-base font-semibold">
                 {format(cursorMonth, "MMMM yyyy")}
               </h2>
               <div className="flex items-center gap-1">
                 <Button
                   size="icon"
                   variant="ghost"
+                  className="size-8"
                   aria-label="Previous month"
                   onClick={() => setCursorMonth((m) => subMonths(m, 1))}
                 >
@@ -165,6 +140,7 @@ function CalendarPage() {
                 <Button
                   size="sm"
                   variant="outline"
+                  className="h-8 px-2.5 text-xs"
                   onClick={() => {
                     const today = new Date();
                     setCursorMonth(startOfMonth(today));
@@ -176,6 +152,7 @@ function CalendarPage() {
                 <Button
                   size="icon"
                   variant="ghost"
+                  className="size-8"
                   aria-label="Next month"
                   onClick={() => setCursorMonth((m) => addMonths(m, 1))}
                 >
@@ -184,15 +161,15 @@ function CalendarPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-7 gap-1 text-center text-xs font-medium text-muted-foreground">
-              {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => (
-                <div key={d} className="py-1">
+            <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-medium text-muted-foreground">
+              {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => (
+                <div key={i} className="py-1">
                   {d}
                 </div>
               ))}
             </div>
 
-            <div className="mt-1 grid grid-cols-7 gap-1.5">
+            <div className="grid grid-cols-7 gap-1">
               {days.map((day) => {
                 const count = (reminders.data ?? []).filter((r) =>
                   isSameDay(new Date(r.due_at), day),
@@ -205,139 +182,124 @@ function CalendarPage() {
                     key={day.toISOString()}
                     type="button"
                     onClick={() => setSelectedDay(day)}
-                    className={`flex min-h-14 flex-col items-center justify-between rounded-xl border p-1.5 text-sm transition-all ${
+                    className={`flex h-10 flex-col items-center justify-center rounded-xl text-xs transition-colors ${
                       active
-                        ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                        ? "bg-primary font-semibold text-primary-foreground"
                         : today
-                          ? "border-primary/60 bg-primary/10"
-                          : "border-border/60 bg-background/60 hover:bg-accent/60"
-                    } ${!inMonth ? "opacity-45" : ""}`}
+                          ? "border border-primary/50 bg-primary/10 font-medium"
+                          : "hover:bg-accent/60"
+                    } ${!inMonth ? "opacity-35" : ""}`}
                   >
-                    <span className="font-medium">{format(day, "d")}</span>
+                    <span>{format(day, "d")}</span>
                     {count > 0 && (
                       <span
-                        className={`rounded-full px-1.5 text-[10px] font-semibold ${
-                          active ? "bg-primary-foreground/20" : "bg-primary/20 text-primary"
+                        className={`mt-0.5 size-1.5 rounded-full ${
+                          active ? "bg-primary-foreground" : "bg-primary"
                         }`}
-                      >
-                        {count}
-                      </span>
+                      />
                     )}
                   </button>
                 );
               })}
             </div>
 
-            <div className="mt-5 border-t pt-4">
-              <h3 className="text-sm font-semibold">
-                {format(selectedDay, "EEEE, MMM d")} · {dayReminders.length} alarm(s),{" "}
-                {dayTasks.data?.length ?? 0} task(s)
-              </h3>
-              <div className="mt-2 space-y-2">
-                {dayReminders.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border bg-background/60 px-3 py-2 text-sm"
-                  >
-                    <span className="truncate font-medium">{r.title}</span>
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {new Date(r.due_at).toLocaleTimeString([], {
-                        hour: "numeric",
-                        minute: "2-digit",
-                      })}
-                    </span>
-                  </div>
-                ))}
-                {dayTasks.data?.map((t) => (
-                  <div
-                    key={t.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-dashed px-3 py-2 text-sm text-muted-foreground"
-                  >
-                    <span className={t.done ? "line-through" : ""}>{t.title}</span>
-                    <span className="text-[11px]">{t.done ? "Done" : "Planner"}</span>
-                  </div>
-                ))}
-                {dayReminders.length === 0 && (dayTasks.data?.length ?? 0) === 0 && (
-                  <p className="text-xs text-muted-foreground">Nothing scheduled for this date.</p>
-                )}
-              </div>
+            <div className="space-y-1.5 border-t pt-3">
+              <p className="text-xs font-semibold text-muted-foreground">
+                {format(selectedDay, "EEE, MMM d")} · {dayReminders.length} alarm ·{" "}
+                {filteredDayTasks.length} task
+              </p>
+              {dayReminders.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex items-center justify-between gap-2 rounded-xl bg-background/60 px-3 py-1.5 text-xs"
+                >
+                  <span className="truncate font-medium">{r.title}</span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    {new Date(r.due_at).toLocaleTimeString([], {
+                      hour: "numeric",
+                      minute: "2-digit",
+                    })}
+                  </span>
+                </div>
+              ))}
+              {filteredDayTasks.map((t) => (
+                <div
+                  key={t.id}
+                  className="flex items-center justify-between gap-2 rounded-xl bg-background/40 px-3 py-1.5 text-xs text-muted-foreground"
+                >
+                  <span className={t.done ? "line-through" : ""}>{t.title}</span>
+                  <span>{t.done ? "Done" : "Task"}</span>
+                </div>
+              ))}
+              {dayReminders.length === 0 && filteredDayTasks.length === 0 && (
+                <p className="text-xs text-muted-foreground">Clear day.</p>
+              )}
             </div>
           </section>
 
-          <section className="space-y-5">
+          <section className="space-y-4">
             <form
               onSubmit={(e) => void addReminder(e)}
-              className="space-y-3 rounded-2xl border bg-card/70 p-4 shadow-sm"
+              className="space-y-2.5 rounded-2xl border bg-card/60 p-4"
             >
-              <h2 className="flex items-center gap-2 font-display text-lg font-semibold">
-                <Plus className="size-4 text-primary" /> Set direct alarm
+              <h2 className="flex items-center gap-1.5 font-display text-sm font-semibold">
+                <Plus className="size-4 text-primary" /> New Alarm
               </h2>
-              <div className="space-y-1.5">
-                <Label htmlFor="cal-title">Title</Label>
+              <Input
+                id="cal-title"
+                aria-label="Alarm title"
+                placeholder="Alarm or reminder title…"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+              <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
                 <Input
-                  id="cal-title"
-                  placeholder="e.g. Wake up, Physics mock test"
+                  id="cal-due"
+                  aria-label="Date and time"
+                  type="datetime-local"
                   required
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  value={due}
+                  onChange={(e) => setDue(e.target.value)}
                 />
+                <Label htmlFor="cal-rec" className="sr-only">
+                  Repeat
+                </Label>
+                <select
+                  id="cal-rec"
+                  value={recurrence}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === "once" || v === "daily" || v === "weekly") setRecurrence(v);
+                  }}
+                  className="h-9 rounded-md border bg-background px-2.5 text-xs"
+                >
+                  <option value="once">Once</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                </select>
               </div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor="cal-due">Date &amp; time</Label>
-                  <Input
-                    id="cal-due"
-                    type="datetime-local"
-                    required
-                    value={due}
-                    onChange={(e) => setDue(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="cal-rec">Repeat</Label>
-                  <select
-                    id="cal-rec"
-                    value={recurrence}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      if (v === "once" || v === "daily" || v === "weekly") setRecurrence(v);
-                    }}
-                    className="h-9 w-full rounded-md border bg-background px-2.5 text-sm"
-                  >
-                    <option value="once">Once</option>
-                    <option value="daily">Daily</option>
-                    <option value="weekly">Weekly</option>
-                  </select>
-                </div>
-              </div>
-              <Button type="submit" disabled={saving || !title.trim()} className="w-full">
-                Set alarm now
+              <Button type="submit" size="sm" disabled={saving || !title.trim()} className="w-full">
+                Set alarm
               </Button>
             </form>
 
-            <div className="space-y-2 rounded-2xl border bg-card/70 p-4 shadow-sm">
-              <h2 className="font-display text-lg font-semibold">All upcoming alarms</h2>
+            <div className="space-y-1.5 rounded-2xl border bg-card/60 p-4">
+              <h2 className="font-display text-sm font-semibold">Upcoming Alarms</h2>
               {(reminders.data ?? []).map((r) => (
                 <div
                   key={r.id}
-                  className="flex flex-wrap items-center justify-between gap-2 border-b py-2.5 last:border-b-0"
+                  className="flex items-center justify-between gap-2 border-b py-2 last:border-b-0"
                 >
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium">{r.title}</p>
-                    <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <p className="truncate text-xs font-medium">{r.title}</p>
+                    <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
                       <Clock className="size-3" />
-                      {new Date(r.due_at).toLocaleString()} · {r.recurrence}
+                      {new Date(r.due_at).toLocaleString()}
+                      {r.recurrence !== "once" ? ` · ${r.recurrence}` : ""}
                     </p>
                   </div>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 px-2 text-xs"
-                      onClick={() => void nudgeReminder(r.id, r.due_at, 15)}
-                    >
-                      +15m
-                    </Button>
+                  <div className="flex items-center gap-0.5">
                     <Button
                       size="icon"
                       variant="ghost"
@@ -348,7 +310,7 @@ function CalendarPage() {
                         void qc.invalidateQueries({ queryKey: ["reminders"] });
                       }}
                     >
-                      <Check className="size-4 text-primary" />
+                      <Check className="size-3.5 text-primary" />
                     </Button>
                     <Button
                       size="icon"
@@ -357,13 +319,13 @@ function CalendarPage() {
                       aria-label={`Delete ${r.title}`}
                       onClick={() => void deleteReminder(r.id)}
                     >
-                      <Trash2 className="size-4 text-destructive" />
+                      <Trash2 className="size-3.5 text-destructive" />
                     </Button>
                   </div>
                 </div>
               ))}
               {(reminders.data?.length ?? 0) === 0 && (
-                <p className="text-sm text-muted-foreground">No upcoming alarms set.</p>
+                <p className="text-xs text-muted-foreground">No upcoming alarms.</p>
               )}
             </div>
           </section>

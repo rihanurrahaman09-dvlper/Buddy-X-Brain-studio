@@ -15,9 +15,21 @@ import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { CornerTalkingBuddy } from "@/components/CornerTalkingBuddy";
+import { QuickCaptureModal } from "@/components/QuickCaptureModal";
 import { Toaster } from "@/components/ui/sonner";
 import { LiveVoiceProvider } from "@/contexts/LiveVoiceContext";
 import { supabase } from "@/integrations/supabase/client";
+import { applyThemeMood, readStoredThemeMood } from "@/lib/theme";
+import {
+  buildDesktopCallbackUrl,
+  captureDesktopAuthParams,
+  clearStoredDesktopTargets,
+  extractAuthTokensFromUrl,
+  getDesktopBridge,
+  readStoredDesktopTargets,
+  shouldForceAccountSelect,
+  stripAuthTokensFromSearch,
+} from "@/lib/desktop-auth";
 
 function NotFoundComponent() {
   return (
@@ -114,8 +126,14 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         rel: "stylesheet",
         href: appCss,
       },
-      { rel: "stylesheet", href: "https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700&display=swap" },
-      { rel: "icon", href: "/favicon.ico", type: "image/x-icon" },
+      {
+        rel: "stylesheet",
+        href: "https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700&display=swap",
+      },
+      { rel: "icon", href: "/buddyx-logo.png", type: "image/png" },
+      { rel: "alternate icon", href: "/favicon.ico", type: "image/x-icon" },
+      { rel: "apple-touch-icon", href: "/buddyx-logo.png" },
+      { rel: "manifest", href: "/manifest.json" },
     ],
   }),
   shellComponent: RootShell,
@@ -143,13 +161,87 @@ function RootComponent() {
   const router = useRouter();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
 
+  // 1. On initial page load (before any route change or auth check), read desktop params
+  if (typeof window !== "undefined") {
+    captureDesktopAuthParams(window.location.search, getDesktopBridge());
+  }
+
   useEffect(() => {
-    const { data } = supabase.auth.onAuthStateChange((event) => {
+    const storedTheme = readStoredThemeMood();
+    if (storedTheme) applyThemeMood(storedTheme);
+    if (typeof window !== "undefined" && "serviceWorker" in navigator) {
+      void navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    const bridge = getDesktopBridge();
+
+    const maybeReturnToDesktop = (
+      session: { access_token: string; refresh_token: string } | null,
+    ) => {
+      if (
+        !session ||
+        bridge?.isDesktopApp ||
+        shouldForceAccountSelect(window.location.search) ||
+        window.location.pathname === "/auth/callback"
+      ) {
+        return false;
+      }
+      const { callback } = readStoredDesktopTargets();
+      if (!callback) return false;
+      clearStoredDesktopTargets();
+      window.location.replace(buildDesktopCallbackUrl(callback, session, "/chat"));
+      return true;
+    };
+
+    const restoreSessionFromUrl = async (rawUrl: string, hash = "") => {
+      const { accessToken, refreshToken, next } = extractAuthTokensFromUrl(rawUrl, hash);
+      if (!accessToken || !refreshToken) return false;
+      try {
+        const { data, error } = await supabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+        });
+        if (!error && data.session) {
+          const cleanSearch = stripAuthTokensFromSearch(window.location.search);
+          const targetPath = next && next.startsWith("/") ? next : "/chat";
+          window.history.replaceState({}, document.title, `${targetPath}${cleanSearch}`);
+          await queryClient.invalidateQueries();
+          await router.navigate({ to: targetPath as "/chat", replace: true });
+          return true;
+        }
+      } catch {
+        // ignore token restore errors
+      }
+      return false;
+    };
+
+    void (async () => {
+      try {
+        const restored = await restoreSessionFromUrl(window.location.search, window.location.hash);
+        if (restored) return;
+        const { data } = await supabase.auth.getSession();
+        maybeReturnToDesktop(data.session);
+      } catch {
+        // ignore
+      }
+    })();
+
+    const unsubscribeBridge = bridge?.onAuthCallback?.((callbackUrl) => {
+      void restoreSessionFromUrl(callbackUrl);
+    });
+
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
       if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
+      if (event === "SIGNED_IN" && maybeReturnToDesktop(session)) {
+        return;
+      }
       void router.invalidate();
       if (event !== "SIGNED_OUT") void queryClient.invalidateQueries();
     });
-    return () => data.subscription.unsubscribe();
+    return () => {
+      data.subscription.unsubscribe();
+      if (typeof unsubscribeBridge === "function") unsubscribeBridge();
+    };
   }, [router, queryClient]);
 
   return (
@@ -166,6 +258,7 @@ function RootComponent() {
           {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
           <Outlet />
           <CornerTalkingBuddy />
+          <QuickCaptureModal />
           <Toaster />
         </LiveVoiceProvider>
       </QueryClientProvider>

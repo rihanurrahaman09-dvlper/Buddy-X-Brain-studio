@@ -42,10 +42,21 @@ function upgradeRequest(request: IncomingMessage): Request {
       headers.append(name, item);
     }
   }
-  const host = request.headers.host;
-  if (!host) throw new Error("Missing voice request host");
-  const protocol = (request.socket as TLSSocket).encrypted ? "https:" : "http:";
-  const origin = new URL(`${protocol}//${host}`).origin;
+  const forwardedHost = request.headers["x-forwarded-host"];
+  const hostHeader =
+    (typeof forwardedHost === "string" ? forwardedHost.split(",")[0]?.trim() : undefined) ||
+    request.headers.host;
+  if (!hostHeader) throw new Error("Missing voice request host");
+  const forwardedProto = request.headers["x-forwarded-proto"];
+  const rawProto =
+    typeof forwardedProto === "string" ? forwardedProto.split(",")[0]?.trim() : undefined;
+  const protocol =
+    rawProto === "https" || rawProto === "http"
+      ? `${rawProto}:`
+      : (request.socket as TLSSocket).encrypted
+        ? "https:"
+        : "http:";
+  const origin = new URL(`${protocol}//${hostHeader}`).origin;
   const url = new URL(request.url ?? "/", origin);
   if (url.origin !== origin) throw new Error("Invalid voice request URL");
   return new Request(url, { method: request.method ?? "GET", headers });
@@ -53,7 +64,9 @@ function upgradeRequest(request: IncomingMessage): Request {
 
 function rejectUpgrade(socket: Duplex, status: number) {
   if (!socket.destroyed) {
-    socket.end(`HTTP/1.1 ${status} Voice connection rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.end(
+      `HTTP/1.1 ${status} Voice connection rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    );
   }
 }
 
@@ -63,6 +76,47 @@ export function liveVoiceDev(): Plugin {
     name: "live-voice-dev",
     apply: "serve",
     configureServer(server) {
+      server.middlewares.use("/api/buddy-chat", (req, res) => {
+        void (async () => {
+          try {
+            const mod = (await server.ssrLoadModule(
+              "/src/lib/buddy-chat-api.server.ts",
+            )) as typeof import("./src/lib/buddy-chat-api.server");
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            }
+            const bodyBuffer = Buffer.concat(chunks);
+            const headers = new Headers();
+            for (const [k, v] of Object.entries(req.headers)) {
+              if (typeof v === "string") headers.set(k, v);
+              else if (Array.isArray(v)) v.forEach((item) => headers.append(k, item));
+            }
+            const url = new URL(
+              req.originalUrl ?? req.url ?? "/api/buddy-chat",
+              "http://localhost:3000",
+            );
+            const webReq = new Request(url, {
+              method: req.method ?? "POST",
+              headers,
+              ...(req.method === "GET" || req.method === "HEAD" ? {} : { body: bodyBuffer }),
+            });
+            const webRes = await mod.handleBuddyChatHttpRequest(webReq);
+            res.statusCode = webRes.status;
+            webRes.headers.forEach((value, key) => res.setHeader(key, value));
+            res.end(await webRes.text());
+          } catch (err) {
+            res.statusCode = 500;
+            res.setHeader("content-type", "application/json; charset=utf-8");
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: err instanceof Error ? err.message : "Chat request failed",
+              }),
+            );
+          }
+        })();
+      });
       const httpServer = server.httpServer;
       if (!httpServer) throw new Error("Live voice preview requires Vite's HTTP server");
       const sockets = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
@@ -78,7 +132,9 @@ export function liveVoiceDev(): Plugin {
               "/src/lib/live-relay.server.ts",
             )) as typeof import("./src/lib/live-relay.server");
             const config = relay.getLiveConfig();
-            const rejection = relay.validateLiveUpgrade(upgradeRequest(request), { allowMissingOrigin: true });
+            const rejection = relay.validateLiveUpgrade(upgradeRequest(request), {
+              allowMissingOrigin: true,
+            });
             if (rejection) return rejectUpgrade(socket, rejection.status);
             if (socket.destroyed) return;
             sockets.handleUpgrade(request, socket, head, (connection) => {

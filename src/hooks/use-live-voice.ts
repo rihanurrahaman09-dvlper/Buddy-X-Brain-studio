@@ -1,4 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createBargeInMonitor } from "@/lib/voice-loop";
+import { clampVoiceTuning, resolveLiveAudioFilterConfig } from "@/lib/voice-tts";
+import {
+  createSpeechSegmentDetector,
+  downsampleTo16kHz,
+  encodePcm16WavBase64,
+  shouldFallbackFromLiveWsError,
+} from "@/lib/voice-turn";
+import type { VoiceTuning } from "@/lib/workspace";
 
 export type LiveEvent = {
   type: string;
@@ -8,6 +17,30 @@ export type LiveEvent = {
   finalized?: boolean;
   data?: string;
   [key: string]: unknown;
+};
+
+export type VoiceTurnPayload = {
+  audioBase64: string;
+  tz: string;
+  imageBase64?: string;
+};
+
+export type VoiceTurnResult =
+  | {
+      ok: true;
+      transcript: string;
+      reply: string;
+      actions: unknown[];
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export type VoiceSpeakHandlers = {
+  onStart?: () => void;
+  onDone?: () => void;
+  onBlocked?: () => void;
 };
 
 type LiveState = {
@@ -65,6 +98,10 @@ export function useLiveVoice(
   options: {
     url?: string;
     startData?: () => Promise<{ token: string; tz: string }>;
+    sendAudioTurn?: (payload: VoiceTurnPayload) => Promise<VoiceTurnResult>;
+    captureFreshVideoFrame?: () => Promise<string | undefined> | string | undefined;
+    speakReply?: (text: string, handlers: VoiceSpeakHandlers) => void;
+    stopSpeech?: () => void;
     onEvent?: (event: LiveEvent) => void | Promise<void>;
   } = {},
 ) {
@@ -103,10 +140,35 @@ export function useLiveVoice(
       url: endpoint.href,
       startData: () =>
         latest.current.startData?.() ?? Promise.reject(new Error("Sign in to start voice.")),
+      ...(latest.current.sendAudioTurn
+        ? {
+            sendAudioTurn: (payload) => latest.current.sendAudioTurn!(payload),
+          }
+        : {}),
+      ...(latest.current.captureFreshVideoFrame
+        ? {
+            captureFreshVideoFrame: () => latest.current.captureFreshVideoFrame?.(),
+          }
+        : {}),
+      ...(latest.current.speakReply
+        ? {
+            speakReply: (text, handlers) => latest.current.speakReply!(text, handlers),
+          }
+        : {}),
+      ...(latest.current.stopSpeech
+        ? {
+            stopSpeech: () => latest.current.stopSpeech!(),
+          }
+        : {}),
       onEvent(event) {
         if (!mounted.current || controller.current !== voice) return;
         if (event.type === "app.connected") {
-          setCall((previous) => ({ ...previous, status: "connected", hasConnected: true }));
+          setCall((previous) => ({
+            ...previous,
+            status: "connected",
+            hasConnected: true,
+            error: null,
+          }));
         } else if (event.type === "app.stopping") {
           setCall((previous) => ({
             ...previous,
@@ -171,33 +233,92 @@ export function useLiveVoice(
   const resumePlayback = useCallback(() => {
     void controller.current?.resumePlayback();
   }, []);
+  const setVolume = useCallback((level: number) => {
+    controller.current?.setVolume(level);
+  }, []);
+  const setTuning = useCallback((tuning: VoiceTuning) => {
+    controller.current?.setTuning(tuning);
+  }, []);
+  const sendVideoFrame = useCallback((base64Jpeg: string) => {
+    return controller.current?.sendVideoFrame(base64Jpeg) ?? false;
+  }, []);
+  const sendJsonEvent = useCallback((event: object) => {
+    return controller.current?.sendJsonEvent(event) ?? false;
+  }, []);
 
-  return { ...call, audioRef, start, stop, setMuted, resumePlayback };
+  return {
+    ...call,
+    audioRef,
+    start,
+    stop,
+    setMuted,
+    resumePlayback,
+    setVolume,
+    setTuning,
+    sendVideoFrame,
+    sendJsonEvent,
+  };
 }
 
 type LiveOptions = {
   url: string;
   startData: () => Promise<{ token: string; tz: string }>;
+  sendAudioTurn?: (payload: VoiceTurnPayload) => Promise<VoiceTurnResult>;
+  captureFreshVideoFrame?: () => Promise<string | undefined> | string | undefined;
+  speakReply?: (text: string, handlers: VoiceSpeakHandlers) => void;
+  stopSpeech?: () => void;
   onEvent: (event: LiveEvent) => void;
 };
 
 function createLiveVoice(options: LiveOptions) {
   let state: "idle" | "starting" | "active" | "stopping" | "closed" = "idle";
+  let mode: "ws" | "http" = "ws";
+  let hasConnected = false;
   let socket: WebSocket | undefined;
   let microphone: MediaStream | undefined;
   let inputCtx: AudioContext | undefined;
   let outputCtx: AudioContext | undefined;
+  let outputGain: GainNode | undefined;
+  let warmthShelf: BiquadFilterNode | undefined;
+  let warmthLowpass: BiquadFilterNode | undefined;
+  let gainLevel = 0.85;
+  let tuningState: VoiceTuning = clampVoiceTuning();
   let processor: ScriptProcessorNode | undefined;
   let sourceNode: MediaStreamAudioSourceNode | undefined;
+  let silentSinkNode: GainNode | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let usageTimer: ReturnType<typeof setInterval> | undefined;
+  let speakingPulseTimer: ReturnType<typeof setInterval> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let nextStartTime = 0;
   const activeSources = new Set<AudioBufferSourceNode>();
   let finalized = false;
+  let manualStopRequested = false;
   let muted = false;
   let speaking = false;
   let speakingIdleTimer: ReturnType<typeof setTimeout> | undefined;
   let lastLevelEmitAt = 0;
+  let authTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  let sessionStartedAtMs = 0;
+  let latestVideoFrame: { data: string; capturedAt: number } | null = null;
+  let lastLiveFramePushAt = 0;
+  let processingTurn = false;
+  let cooldownUntilMs = 0;
+  let turnCounter = 0;
+  const bargeInMonitor = createBargeInMonitor({ threshold: 0.18, holdMs: 180 });
+  const bargeInPreRoll: string[] = [];
+  const speechDetector = createSpeechSegmentDetector();
+
+  async function captureNow(): Promise<string | undefined> {
+    const fresh = await options.captureFreshVideoFrame?.();
+    if (fresh) {
+      const now = Date.now();
+      latestVideoFrame = { data: fresh, capturedAt: now };
+      lastLiveFramePushAt = now;
+      return fresh;
+    }
+    return undefined;
+  }
 
   function starting() {
     return state === "starting";
@@ -223,6 +344,10 @@ function createLiveVoice(options: LiveOptions) {
 
   function setSpeakingState(active: boolean, level?: number) {
     clearTimeout(speakingIdleTimer);
+    if (!active) {
+      clearInterval(speakingPulseTimer);
+      speakingPulseTimer = undefined;
+    }
     if (speaking !== active) {
       speaking = active;
       options.onEvent({ type: "app.speaking", active, level: active ? (level ?? 0.45) : 0 });
@@ -237,6 +362,10 @@ function createLiveVoice(options: LiveOptions) {
 
   function clearPlayback() {
     clearTimeout(speakingIdleTimer);
+    clearInterval(speakingPulseTimer);
+    speakingPulseTimer = undefined;
+    bargeInMonitor.reset();
+    bargeInPreRoll.length = 0;
     for (const node of activeSources) {
       try {
         node.stop();
@@ -251,33 +380,77 @@ function createLiveVoice(options: LiveOptions) {
 
   function stopAudio() {
     clearPlayback();
+    speechDetector.reset();
     processor?.disconnect();
     sourceNode?.disconnect();
+    silentSinkNode?.disconnect();
+    warmthShelf?.disconnect();
+    warmthLowpass?.disconnect();
+    outputGain?.disconnect();
     processor = undefined;
     sourceNode = undefined;
+    silentSinkNode = undefined;
+    warmthShelf = undefined;
+    warmthLowpass = undefined;
+    outputGain = undefined;
     microphone?.getTracks().forEach((track) => track.stop());
     microphone = undefined;
-    void inputCtx?.close();
-    void outputCtx?.close();
+    void inputCtx?.close().catch(() => {});
+    void outputCtx?.close().catch(() => {});
     inputCtx = undefined;
     outputCtx = undefined;
+  }
+
+  function detachSocket() {
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    try {
+      socket.close();
+    } catch {
+      // ignore close errors
+    }
+    socket = undefined;
   }
 
   function release() {
     if (state === "closed") return;
     state = "closed";
     clearInterval(heartbeat);
+    clearInterval(usageTimer);
+    clearInterval(speakingPulseTimer);
     clearTimeout(deadline);
     clearTimeout(speakingIdleTimer);
     window.removeEventListener("pagehide", stop);
+    if (mode === "http") {
+      options.stopSpeech?.();
+    }
     stopAudio();
-    socket?.close();
-    options.onEvent({ type: "app.closed", finalized });
+    detachSocket();
+    options.onEvent({
+      type: "app.closed",
+      finalized,
+      reason: manualStopRequested ? "manual" : "drop",
+    });
   }
 
   function stop() {
     if (state === "stopping" || state === "closed") return;
+    manualStopRequested = true;
     state = "stopping";
+    if (mode === "http") {
+      options.stopSpeech?.();
+      const elapsedSeconds = sessionStartedAtMs
+        ? Math.max(0, Math.round((Date.now() - sessionStartedAtMs) / 1000))
+        : 0;
+      finalized = true;
+      options.onEvent({ type: "session.closed", usage: { seconds: elapsedSeconds } });
+      options.onEvent({ type: "app.stopping" });
+      release();
+      return;
+    }
     try {
       send({ type: "session.close" });
     } catch {
@@ -285,6 +458,7 @@ function createLiveVoice(options: LiveOptions) {
     }
     stopAudio();
     clearInterval(heartbeat);
+    clearInterval(usageTimer);
     clearTimeout(deadline);
     deadline = setTimeout(release, 5_000);
     options.onEvent({ type: "app.stopping" });
@@ -294,6 +468,7 @@ function createLiveVoice(options: LiveOptions) {
   function setMuted(value: boolean) {
     if (state !== "starting" && state !== "active") return false;
     muted = value;
+    if (muted) speechDetector.reset();
     microphone?.getAudioTracks().forEach((track) => {
       track.enabled = !muted;
     });
@@ -301,7 +476,11 @@ function createLiveVoice(options: LiveOptions) {
   }
 
   async function resumePlayback() {
-    if (!outputCtx || (state !== "starting" && state !== "active")) return;
+    if (state !== "starting" && state !== "active") return;
+    if (!outputCtx) {
+      options.onEvent({ type: "app.playback.resumed" });
+      return;
+    }
     try {
       await outputCtx.resume();
       if (outputCtx.state === "running") {
@@ -320,6 +499,47 @@ function createLiveVoice(options: LiveOptions) {
     stop();
   }
 
+  function setVolume(level: number) {
+    gainLevel = Math.max(0, Math.min(1, level / 100));
+    if (outputGain && outputCtx) {
+      outputGain.gain.setValueAtTime(gainLevel, outputCtx.currentTime);
+    }
+  }
+
+  function setTuning(tuning: VoiceTuning) {
+    tuningState = clampVoiceTuning(tuning);
+    const cfg = resolveLiveAudioFilterConfig(tuningState);
+    if (outputCtx) {
+      if (warmthShelf) warmthShelf.gain.setValueAtTime(cfg.lowShelfDb, outputCtx.currentTime);
+      if (warmthLowpass)
+        warmthLowpass.frequency.setValueAtTime(cfg.lowpassHz, outputCtx.currentTime);
+      for (const node of activeSources) {
+        try {
+          node.playbackRate.setValueAtTime(cfg.playbackRate, outputCtx.currentTime);
+        } catch {
+          // ignore stopped source
+        }
+      }
+    }
+  }
+
+  function sendVideoFrame(base64Jpeg: string) {
+    if (state !== "active" || !base64Jpeg) return false;
+    if (mode === "http") {
+      latestVideoFrame = { data: base64Jpeg, capturedAt: Date.now() };
+      return true;
+    }
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    send({ type: "video", data: base64Jpeg });
+    return true;
+  }
+
+  function sendJsonEvent(event: object) {
+    if (state !== "active" || mode !== "ws" || socket?.readyState !== WebSocket.OPEN) return false;
+    send(event);
+    return true;
+  }
+
   function playChunk(base64: string) {
     if (!outputCtx || (state !== "active" && state !== "starting")) return;
     if (outputCtx.state === "suspended") {
@@ -330,12 +550,20 @@ function createLiveVoice(options: LiveOptions) {
     const level = Math.max(0.22, sampleRms(samples));
     const buffer = outputCtx.createBuffer(1, samples.length, 24000);
     buffer.getChannelData(0).set(samples);
+    const filterCfg = resolveLiveAudioFilterConfig(tuningState);
     const source = outputCtx.createBufferSource();
     source.buffer = buffer;
-    source.connect(outputCtx.destination);
+    source.playbackRate.value = filterCfg.playbackRate;
+    if (warmthShelf) {
+      source.connect(warmthShelf);
+    } else if (outputGain) {
+      source.connect(outputGain);
+    } else {
+      source.connect(outputCtx.destination);
+    }
     const now = outputCtx.currentTime;
     const startAt = Math.max(now, nextStartTime);
-    nextStartTime = startAt + buffer.duration;
+    nextStartTime = startAt + buffer.duration / filterCfg.playbackRate;
     activeSources.add(source);
     setSpeakingState(true, level);
     source.onended = () => {
@@ -350,8 +578,226 @@ function createLiveVoice(options: LiveOptions) {
     source.start(startAt);
   }
 
+  async function handleHttpTurn(wavBase64: string, preCapturedFrame?: string) {
+    if (state !== "active" || !options.sendAudioTurn) return;
+    processingTurn = true;
+    speechDetector.reset();
+    options.onEvent({ type: "app.delegation.pending" });
+
+    // Capture the exact frame visible when the user finishes speaking ("talk and show at the same time")
+    const freshCaptured = preCapturedFrame ?? (await captureNow());
+    const freshImage =
+      freshCaptured ??
+      (latestVideoFrame && Date.now() - latestVideoFrame.capturedAt <= 1_500
+        ? latestVideoFrame.data
+        : undefined);
+
+    try {
+      const result = await options.sendAudioTurn({
+        audioBase64: wavBase64,
+        tz: authTz,
+        ...(freshImage ? { imageBase64: freshImage } : {}),
+      });
+      if (state !== "active") return;
+      processingTurn = false;
+
+      if (!result.ok) {
+        options.onEvent({ type: "app.turn.idle" });
+        const fatalKeyOrAuth = /GEMINI_API_KEY|API key|sign in|unauthorized/i.test(result.error);
+        if (fatalKeyOrAuth) {
+          fail(result.error);
+        } else {
+          options.onEvent({ type: "app.error", error: { message: result.error } });
+          cooldownUntilMs = Date.now() + 800;
+        }
+        return;
+      }
+
+      const transcript = result.transcript.trim();
+      if (!transcript) {
+        options.onEvent({ type: "app.turn.idle" });
+        cooldownUntilMs = Date.now() + 200;
+        return;
+      }
+
+      const baseMs = turnCounter++ * 3000;
+      options.onEvent({
+        type: "session.input_transcript.delta",
+        delta: transcript,
+        start_ms: baseMs,
+        end_ms: baseMs + 700,
+      });
+
+      for (const action of result.actions) {
+        options.onEvent({ type: "app.action", action });
+      }
+
+      const reply = result.reply.trim();
+      if (!reply) {
+        options.onEvent({ type: "app.turn.idle" });
+        cooldownUntilMs = Date.now() + 250;
+        return;
+      }
+
+      options.onEvent({
+        type: "session.output_transcript.delta",
+        delta: reply,
+        start_ms: baseMs + 800,
+        end_ms: baseMs + 1600,
+      });
+
+      if (options.speakReply) {
+        let settledSpeech = false;
+        const finishSpeechTurn = () => {
+          if (settledSpeech) return;
+          settledSpeech = true;
+          clearInterval(speakingPulseTimer);
+          speakingPulseTimer = undefined;
+          if (state === "active") {
+            setSpeakingState(false, 0);
+            cooldownUntilMs = Date.now() + 250;
+            speechDetector.reset();
+          }
+        };
+        const safetyWatchdog = setTimeout(
+          finishSpeechTurn,
+          Math.min(24_000, Math.max(8_000, reply.length * 115)),
+        );
+        options.speakReply(reply, {
+          onStart: () => {
+            if (state !== "active" || settledSpeech) return;
+            setSpeakingState(true, 0.5);
+            clearInterval(speakingPulseTimer);
+            speakingPulseTimer = setInterval(() => {
+              if (state === "active" && speaking && !settledSpeech) {
+                const wave = Number((0.36 + Math.random() * 0.34).toFixed(2));
+                setSpeakingState(true, wave);
+              }
+            }, 130);
+          },
+          onDone: () => {
+            clearTimeout(safetyWatchdog);
+            finishSpeechTurn();
+          },
+          onBlocked: () => {
+            clearTimeout(safetyWatchdog);
+            finishSpeechTurn();
+            if (state === "active") {
+              options.onEvent({ type: "app.playback.blocked" });
+            }
+          },
+        });
+      } else {
+        cooldownUntilMs = Date.now() + 250;
+      }
+    } catch {
+      if (state !== "active") return;
+      processingTurn = false;
+      options.onEvent({ type: "app.turn.idle" });
+      cooldownUntilMs = Date.now() + 800;
+    }
+  }
+
+  function startHttpVoiceMode() {
+    if (!starting() && state !== "active") return;
+    if (!options.sendAudioTurn) {
+      fail("Voice connection failed");
+      return;
+    }
+    mode = "http";
+    hasConnected = true;
+    state = "active";
+    sessionStartedAtMs = Date.now();
+    clearTimeout(deadline);
+    detachSocket();
+
+    if (inputCtx && microphone) {
+      void inputCtx.resume().catch(() => {});
+      sourceNode = inputCtx.createMediaStreamSource(microphone);
+      processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      silentSinkNode = inputCtx.createGain();
+      silentSinkNode.gain.value = 0;
+
+      const captureSampleRate = inputCtx.sampleRate || 16000;
+      processor.onaudioprocess = (e) => {
+        if (state !== "active" || muted) return;
+        const rawChunk = e.inputBuffer.getChannelData(0);
+        const downsampled = downsampleTo16kHz(rawChunk, captureSampleRate, 16000);
+        const rms = sampleRms(downsampled);
+        const nowMs = Date.now();
+
+        if (speaking) {
+          const perfNow = typeof performance !== "undefined" ? performance.now() : nowMs;
+          const confirmedBargeIn = bargeInMonitor.evaluate(rms, perfNow, true);
+          if (confirmedBargeIn) {
+            options.stopSpeech?.();
+            setSpeakingState(false, 0);
+            cooldownUntilMs = 0;
+            bargeInMonitor.reset();
+            speechDetector.reset();
+            speechDetector.push(downsampled, rms, nowMs);
+            options.onEvent({ type: "app.barge_in", level: rms });
+          }
+          return;
+        }
+
+        if (processingTurn || nowMs < cooldownUntilMs) {
+          speechDetector.reset();
+          return;
+        }
+
+        if (nowMs - lastLevelEmitAt >= 90) {
+          lastLevelEmitAt = nowMs;
+          options.onEvent({ type: "app.level", level: rms });
+        }
+
+        const seg = speechDetector.push(downsampled, rms, nowMs);
+        if (seg.status === "speaking" && nowMs - lastLiveFramePushAt >= 450) {
+          void captureNow();
+        } else if (seg.status === "commit") {
+          const wavBase64 = encodePcm16WavBase64(seg.audioSamples, 16000);
+          void captureNow().then((commitFrame) => handleHttpTurn(wavBase64, commitFrame));
+        }
+      };
+
+      sourceNode.connect(processor);
+      processor.connect(silentSinkNode);
+      silentSinkNode.connect(inputCtx.destination);
+    }
+
+    usageTimer = setInterval(() => {
+      if (state === "active") {
+        options.onEvent({
+          type: "session.usage.updated",
+          usage: { seconds: Math.round((Date.now() - sessionStartedAtMs) / 1000) },
+        });
+      }
+    }, 2_000);
+
+    options.onEvent({
+      type: "gateway.session.created",
+      session: { id: "http-voice", mode: "http" },
+    });
+    options.onEvent({ type: "app.connected" });
+  }
+
+  function tryWsFallback(errorMessage?: string): boolean {
+    if (
+      mode === "ws" &&
+      !hasConnected &&
+      starting() &&
+      options.sendAudioTurn &&
+      shouldFallbackFromLiveWsError(hasConnected, errorMessage)
+    ) {
+      startHttpVoiceMode();
+      return true;
+    }
+    return false;
+  }
+
   async function start() {
     if (state !== "idle") return;
+    manualStopRequested = false;
     state = "starting";
     window.addEventListener("pagehide", stop);
     try {
@@ -364,8 +810,32 @@ function createLiveVoice(options: LiveOptions) {
         return;
       }
 
-      inputCtx = new AudioContext({ sampleRate: 16000 });
-      outputCtx = new AudioContext({ sampleRate: 24000 });
+      try {
+        inputCtx = new AudioContext({ sampleRate: 16000 });
+      } catch {
+        inputCtx = new AudioContext();
+      }
+      try {
+        outputCtx = new AudioContext({ sampleRate: 24000 });
+      } catch {
+        outputCtx = new AudioContext();
+      }
+      const initialFilter = resolveLiveAudioFilterConfig(tuningState);
+      warmthShelf = outputCtx.createBiquadFilter();
+      warmthShelf.type = "lowshelf";
+      warmthShelf.frequency.value = 260;
+      warmthShelf.gain.value = initialFilter.lowShelfDb;
+
+      warmthLowpass = outputCtx.createBiquadFilter();
+      warmthLowpass.type = "lowpass";
+      warmthLowpass.frequency.value = initialFilter.lowpassHz;
+
+      outputGain = outputCtx.createGain();
+      outputGain.gain.value = gainLevel;
+
+      warmthShelf.connect(warmthLowpass);
+      warmthLowpass.connect(outputGain);
+      outputGain.connect(outputCtx.destination);
       await outputCtx.resume().catch(() => {});
       if (outputCtx.state === "suspended") {
         options.onEvent({ type: "app.playback.blocked" });
@@ -377,40 +847,95 @@ function createLiveVoice(options: LiveOptions) {
       }
 
       const auth = await options.startData();
+      authTz = auth.tz || authTz;
       if (!starting()) return;
 
-      socket = new WebSocket(options.url);
-      deadline = setTimeout(() => fail("Voice session did not start"), 20_000);
+      try {
+        socket = new WebSocket(options.url);
+      } catch {
+        if (tryWsFallback("Voice connection failed")) return;
+        fail("Voice connection failed");
+        return;
+      }
+
+      deadline = setTimeout(() => {
+        if (tryWsFallback("Voice session did not start")) return;
+        fail("Voice session did not start");
+      }, 15_000);
 
       socket.onopen = () => {
-        if (!starting()) return release();
+        if (!starting() || mode !== "ws") return release();
         send({ type: "app.start", ...auth });
       };
 
       socket.onmessage = ({ data }) => {
+        if (mode !== "ws") return;
         try {
           const event: LiveEvent = JSON.parse(data);
           if (event.type === "session.started") {
             if (starting()) {
+              hasConnected = true;
               state = "active";
               clearTimeout(deadline);
               if (inputCtx && microphone) {
                 sourceNode = inputCtx.createMediaStreamSource(microphone);
                 processor = inputCtx.createScriptProcessor(4096, 1, 1);
+                silentSinkNode = inputCtx.createGain();
+                silentSinkNode.gain.value = 0;
                 processor.onaudioprocess = (e) => {
                   if (state !== "active" || muted) return;
-                  const chunk = e.inputBuffer.getChannelData(0);
+                  const rawChunk = e.inputBuffer.getChannelData(0);
+                  const chunk = downsampleTo16kHz(rawChunk, inputCtx?.sampleRate ?? 16000, 16000);
+                  const rms = sampleRms(chunk);
+                  const pcmBase64 = floatToPcm16Base64(chunk);
+
                   if (!speaking) {
+                    bargeInMonitor.reset();
+                    bargeInPreRoll.length = 0;
                     const now = Date.now();
                     if (now - lastLevelEmitAt >= 100) {
                       lastLevelEmitAt = now;
-                      options.onEvent({ type: "app.level", level: sampleRms(chunk) });
+                      options.onEvent({ type: "app.level", level: rms });
                     }
+                    // Synchronize live vision frame right while the user is actively speaking
+                    if (rms >= 0.045 && now - lastLiveFramePushAt >= 420) {
+                      lastLiveFramePushAt = now;
+                      void captureNow().then((frame) => {
+                        if (frame) sendVideoFrame(frame);
+                      });
+                    }
+                    send({ type: "audio", data: pcmBase64 });
+                    return;
                   }
-                  send({ type: "audio", data: floatToPcm16Base64(chunk) });
+
+                  // While AI is speaking: require >= 180ms continuous speech above threshold before interrupting
+                  const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+                  const confirmedBargeIn = bargeInMonitor.evaluate(rms, nowMs, true);
+                  if (confirmedBargeIn) {
+                    const buffered = bargeInPreRoll.splice(0, bargeInPreRoll.length);
+                    clearPlayback();
+                    options.onEvent({ type: "app.barge_in", level: rms });
+                    const wallNow = Date.now();
+                    if (wallNow - lastLiveFramePushAt >= 300) {
+                      lastLiveFramePushAt = wallNow;
+                      void captureNow().then((frame) => {
+                        if (frame) sendVideoFrame(frame);
+                      });
+                    }
+                    for (const frame of buffered) {
+                      send({ type: "audio", data: frame });
+                    }
+                    send({ type: "audio", data: pcmBase64 });
+                  } else if (rms >= 0.18) {
+                    bargeInPreRoll.push(pcmBase64);
+                    if (bargeInPreRoll.length > 5) bargeInPreRoll.shift();
+                  } else {
+                    bargeInPreRoll.length = 0;
+                  }
                 };
                 sourceNode.connect(processor);
-                processor.connect(inputCtx.destination);
+                processor.connect(silentSinkNode);
+                silentSinkNode.connect(inputCtx.destination);
               }
               heartbeat = setInterval(() => {
                 if (state === "active") send({ type: "gateway.heartbeat" });
@@ -429,17 +954,25 @@ function createLiveVoice(options: LiveOptions) {
             options.onEvent(event);
             return release();
           } else if (event.type === "app.error" || event.type === "gateway.error") {
+            const errMsg = event.error?.message;
+            if (tryWsFallback(errMsg)) return;
             options.onEvent(event);
             return stop();
           }
           options.onEvent(event);
         } catch {
+          if (tryWsFallback("Invalid voice event")) return;
           fail("Invalid voice event");
         }
       };
 
-      socket.onerror = () => fail("Voice connection failed");
+      socket.onerror = () => {
+        if (tryWsFallback("Voice connection failed")) return;
+        fail("Voice connection failed");
+      };
       socket.onclose = () => {
+        if (mode !== "ws") return;
+        if (tryWsFallback("Voice control connection closed")) return;
         if (state !== "stopping" && state !== "closed") {
           options.onEvent({
             type: "app.error",
@@ -453,5 +986,14 @@ function createLiveVoice(options: LiveOptions) {
     }
   }
 
-  return { start, stop, setMuted, resumePlayback };
+  return {
+    start,
+    stop,
+    setMuted,
+    resumePlayback,
+    setVolume,
+    setTuning,
+    sendVideoFrame,
+    sendJsonEvent,
+  };
 }

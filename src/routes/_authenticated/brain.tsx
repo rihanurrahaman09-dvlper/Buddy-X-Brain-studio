@@ -5,19 +5,25 @@ import { useServerFn } from "@tanstack/react-start";
 import {
   Brain,
   Clock,
+  Download,
   GraduationCap,
+  Headphones,
   MessageSquareOff,
   Pin,
   Plus,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { VoiceQuizModal } from "@/components/VoiceQuizModal";
+import { downloadText } from "@/components/WorkspacePanels";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import { supabase } from "@/integrations/supabase/client";
+import { PrivacyGate } from "@/vision";
+import { isVisibleMemoryTag } from "@/lib/knowledge-scope";
+import { memoriesToMarkdown } from "@/lib/routines";
+import { classifyStudyDeck } from "@/lib/study-sr";
 import { changeWorkspace } from "@/lib/workspace.functions";
 import {
   defaultSettings,
@@ -28,7 +34,7 @@ import {
 } from "@/lib/workspace";
 
 export const Route = createFileRoute("/_authenticated/brain")({
-  head: () => ({ meta: [{ title: "Brain, Memory & Study — BuddyX" }] }),
+  head: () => ({ meta: [{ title: "Memory & Study — BuddyX" }] }),
   component: BrainPage,
 });
 
@@ -36,6 +42,7 @@ function BrainPage() {
   const qc = useQueryClient();
   const change = useServerFn(changeWorkspace);
 
+  const [tab, setTab] = useState<"memories" | "cards" | "cleanup">("memories");
   const [newMemory, setNewMemory] = useState("");
   const [newTag, setNewTag] = useState<MemoryTag>("PERMANENT");
   const [filterTag, setFilterTag] = useState<"ALL" | MemoryTag>("ALL");
@@ -48,6 +55,7 @@ function BrainPage() {
   const [subject, setSubject] = useState("Biology");
   const [cardIndex, setCardIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
+  const [voiceQuizOpen, setVoiceQuizOpen] = useState(false);
 
   const workspace = useQuery({
     queryKey: ["workspace"],
@@ -92,10 +100,12 @@ function BrainPage() {
   });
 
   const settings = workspace.data ?? defaultSettings;
-  const parsedMemories = (memories.data ?? []).map((m) => ({
-    ...m,
-    ...parseTaggedMemory(m.content),
-  }));
+  const parsedMemories = (memories.data ?? [])
+    .map((m) => ({
+      ...m,
+      ...parseTaggedMemory(m.content),
+    }))
+    .filter((m) => isVisibleMemoryTag(m.tag));
   const filteredMemories = parsedMemories.filter((m) => filterTag === "ALL" || m.tag === filterTag);
 
   const subjects = [...new Set((flashcards.data ?? []).map((c) => c.subject))];
@@ -103,6 +113,7 @@ function BrainPage() {
   const deck = (flashcards.data ?? []).filter(
     (c) => c.subject.toLowerCase() === activeSubject.toLowerCase(),
   );
+  const deckStats = classifyStudyDeck(flashcards.data ?? [], settings.srProgress);
   const currentCard = deck[cardIndex % Math.max(1, deck.length)];
 
   async function addMemory(e: React.FormEvent) {
@@ -137,7 +148,7 @@ function BrainPage() {
     const needle = matchMsgText.trim().toLowerCase();
     const matched = (data ?? []).filter((m) => !needle || m.content.toLowerCase().includes(needle));
     if (!matched.length) {
-      toast("No messages matched that time window or filter.");
+      toast("No messages matched that filter.");
       return;
     }
     const del = await supabase
@@ -152,28 +163,42 @@ function BrainPage() {
       return;
     }
     void qc.invalidateQueries({ queryKey: ["messages"] });
-    toast.success(`Deleted ${matched.length} message(s) from history.`);
+    toast.success(`Deleted ${matched.length} message(s).`);
   }
 
   return (
-    <div className="buddy-panel-enter flex min-h-0 flex-1 flex-col overflow-y-auto p-5 md:p-8">
-      <div className="mx-auto w-full max-w-6xl space-y-6">
-        <header className="border-b pb-4">
-          <h1 className="flex items-center gap-2 font-display text-2xl font-semibold">
-            <Brain className="size-6 text-primary" /> Brain, Permanent Memory &amp; Advice
+    <div className="buddy-panel-enter flex min-h-0 flex-1 flex-col overflow-y-auto p-4 sm:p-6 md:p-8">
+      <div className="mx-auto w-full max-w-3xl space-y-5">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+          <h1 className="flex items-center gap-2 font-display text-xl font-semibold sm:text-2xl">
+            <Brain className="size-5 text-primary" /> Memory &amp; Brain
           </h1>
-          <p className="text-sm text-muted-foreground">
-            Permanent facts, calibrated advice, learnings from closed chats, universal improvements,
-            study flashcards, and selective history deletion.
-          </p>
+          <div className="inline-flex rounded-xl border bg-background/80 p-0.5">
+            {(
+              [
+                ["memories", "Memories"],
+                ["cards", "Study Cards"],
+                ["cleanup", "Calibration & Cleanup"],
+              ] as const
+            ).map(([id, label]) => (
+              <Button
+                key={id}
+                size="sm"
+                variant={tab === id ? "default" : "ghost"}
+                className="h-7 rounded-lg px-2.5 text-xs"
+                onClick={() => setTab(id)}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
         </header>
 
-        <div className="grid gap-6 lg:grid-cols-[1.2fr_1fr]">
-          <section className="space-y-4 rounded-2xl border bg-card/70 p-5 shadow-sm">
+        {tab === "memories" && (
+          <section className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-display text-lg font-semibold">Memory &amp; Learning Vault</h2>
               <div className="flex flex-wrap gap-1">
-                {(["ALL", "PERMANENT", "ADVICE", "CHAT_LEARNED", "UNIVERSAL"] as const).map((t) => (
+                {(["ALL", "PERMANENT", "ADVICE", "CHAT_LEARNED"] as const).map((t) => (
                   <Button
                     key={t}
                     size="sm"
@@ -187,84 +212,169 @@ function BrainPage() {
                         ? "Permanent"
                         : t === "ADVICE"
                           ? "Advice"
-                          : t === "CHAT_LEARNED"
-                            ? "Closed Chats"
-                            : "Universal"}
+                          : "Learned"}
                   </Button>
                 ))}
               </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                onClick={() =>
+                  downloadText("buddyx-memories.md", memoriesToMarkdown(parsedMemories))
+                }
+              >
+                <Download className="size-3.5" /> Export
+              </Button>
             </div>
 
             <form
               onSubmit={(e) => void addMemory(e)}
-              className="space-y-2 rounded-xl border bg-background/60 p-3"
+              className="flex flex-wrap gap-2 rounded-2xl border bg-card/60 p-3"
             >
-              <div className="flex flex-wrap gap-2">
-                <select
-                  aria-label="Memory category"
-                  value={newTag}
-                  onChange={(e) => setNewTag(e.target.value as MemoryTag)}
-                  className="h-9 rounded-md border bg-background px-2 text-xs font-medium"
-                >
-                  <option value="PERMANENT">Permanent Memory</option>
-                  <option value="ADVICE">User Advice / Preference</option>
-                  <option value="CHAT_LEARNED">Chat Learning</option>
-                  <option value="UNIVERSAL">Universal Rule</option>
-                </select>
-                <Input
-                  className="min-w-48 flex-1"
-                  placeholder="Add permanent fact, study goal, or advice for BuddyX…"
-                  value={newMemory}
-                  onChange={(e) => setNewMemory(e.target.value)}
-                />
-                <Button type="submit" disabled={!newMemory.trim()}>
-                  <Plus className="size-4" /> Save
-                </Button>
-              </div>
+              <select
+                aria-label="Memory category"
+                value={newTag}
+                onChange={(e) => setNewTag(e.target.value as MemoryTag)}
+                className="h-9 rounded-md border bg-background px-2 text-xs font-medium"
+              >
+                <option value="PERMANENT">Permanent</option>
+                <option value="ADVICE">Advice</option>
+                <option value="CHAT_LEARNED">Chat Learned</option>
+              </select>
+              <Input
+                className="min-w-44 flex-1"
+                placeholder="Save a key fact, goal, or preference…"
+                value={newMemory}
+                onChange={(e) => setNewMemory(e.target.value)}
+              />
+              <Button type="submit" size="sm" disabled={!newMemory.trim()}>
+                <Plus className="size-4" /> Save
+              </Button>
             </form>
 
-            <div className="space-y-2">
-              {filteredMemories.map((m) => (
-                <div
-                  key={m.id}
-                  className="flex items-start gap-2.5 rounded-xl border bg-background/60 p-3"
-                >
-                  <Pin className="mt-0.5 size-4 shrink-0 text-primary" />
-                  <div className="min-w-0 flex-1">
-                    <span className="inline-block rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-                      {m.tag}
-                    </span>
-                    <p className="mt-1 break-words text-sm">{m.text}</p>
+            <PrivacyGate title="Saved Memories">
+              <div className="space-y-2">
+                {filteredMemories.map((m) => (
+                  <div
+                    key={m.id}
+                    className="flex items-start gap-2.5 rounded-xl border bg-card/50 px-3.5 py-2.5"
+                  >
+                    <Pin className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                    <div className="min-w-0 flex-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-primary">
+                        {m.tag}
+                      </span>
+                      <p className="break-words text-sm">{m.text}</p>
+                    </div>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="size-7 shrink-0"
+                      aria-label={`Delete memory ${m.text}`}
+                      onClick={async () => {
+                        await supabase.from("memories").delete().eq("id", m.id);
+                        void qc.invalidateQueries({ queryKey: ["memories"] });
+                      }}
+                    >
+                      <Trash2 className="size-3.5 text-destructive" />
+                    </Button>
                   </div>
+                ))}
+                {filteredMemories.length === 0 && (
+                  <p className="py-6 text-center text-xs text-muted-foreground">
+                    No memories in this category yet.
+                  </p>
+                )}
+              </div>
+            </PrivacyGate>
+          </section>
+        )}
+
+        {tab === "cards" && (
+          <section className="space-y-4 rounded-2xl border bg-card/60 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 font-display text-base font-semibold">
+                  <GraduationCap className="size-4 text-primary" /> Flashcards
+                </h2>
+                <p className="text-xs tabular-nums text-muted-foreground">
+                  {deckStats.dueCount} due · {deckStats.weakCount} weak · {deckStats.masteredCount}{" "}
+                  mastered
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={(flashcards.data?.length ?? 0) === 0}
+                  onClick={() => setVoiceQuizOpen(true)}
+                >
+                  <Headphones className="size-3.5 text-primary" /> Voice Quiz
+                </Button>
+                <Input
+                  className="max-w-36"
+                  aria-label="Flashcard subject"
+                  value={activeSubject}
+                  onChange={(e) => {
+                    setSubject(e.target.value);
+                    setCardIndex(0);
+                    setFlipped(false);
+                  }}
+                />
+              </div>
+            </div>
+            {currentCard ? (
+              <div className="space-y-3 rounded-xl border bg-background/70 p-4">
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span>
+                    Card {(cardIndex % deck.length) + 1} of {deck.length} · {currentCard.subject}
+                  </span>
                   <Button
                     size="icon"
                     variant="ghost"
-                    className="size-7 shrink-0"
-                    aria-label={`Delete memory ${m.text}`}
+                    className="size-6"
+                    aria-label="Delete flashcard"
                     onClick={async () => {
-                      await supabase.from("memories").delete().eq("id", m.id);
-                      void qc.invalidateQueries({ queryKey: ["memories"] });
+                      await supabase.from("flashcards").delete().eq("id", currentCard.id);
+                      void qc.invalidateQueries({ queryKey: ["flashcards"] });
                     }}
                   >
                     <Trash2 className="size-3.5 text-destructive" />
                   </Button>
                 </div>
-              ))}
-              {filteredMemories.length === 0 && (
-                <p className="text-sm text-muted-foreground">No memories in this category yet.</p>
-              )}
-            </div>
-          </section>
-
-          <section className="space-y-5">
-            <div className="space-y-3 rounded-2xl border bg-card/70 p-5 shadow-sm">
-              <h2 className="flex items-center gap-2 font-display text-lg font-semibold">
-                <Clock className="size-4 text-primary" /> Alarm Accuracy Calibration
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                BuddyX automatically adjusts alarm timing based on your advice (or set a buffer
-                here).
+                <p className="min-h-14 text-sm font-medium">
+                  {flipped ? currentCard.answer : currentCard.question}
+                </p>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="outline" onClick={() => setFlipped(!flipped)}>
+                    {flipped ? "Show question" : "Reveal answer"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setCardIndex((i) => i + 1);
+                      setFlipped(false);
+                    }}
+                  >
+                    Next card
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <p className="text-sm text-muted-foreground">
+                No flashcards for this subject yet. Ask BuddyX to generate study cards!
               </p>
+            )}
+          </section>
+        )}
+
+        {tab === "cleanup" && (
+          <section className="space-y-5">
+            <div className="space-y-3 rounded-2xl border bg-card/60 p-4">
+              <h2 className="flex items-center gap-2 font-display text-sm font-semibold">
+                <Clock className="size-4 text-primary" /> Alarm Lead Buffer
+              </h2>
               <div className="flex items-center gap-3">
                 <Label htmlFor="lead-mins" className="text-xs">
                   Remind earlier (minutes):
@@ -288,54 +398,30 @@ function BrainPage() {
                   }}
                 />
               </div>
-              {settings.aiCalibration.universalRules.length > 0 && (
-                <div className="border-t pt-3">
-                  <p className="flex items-center gap-1.5 text-xs font-semibold text-primary">
-                    <Sparkles className="size-3.5" /> Active universal rules
-                  </p>
-                  <ul className="mt-1 space-y-1 text-xs text-muted-foreground">
-                    {settings.aiCalibration.universalRules.slice(0, 5).map((r, i) => (
-                      <li key={i}>• {r}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
             </div>
 
             <form
               onSubmit={(e) => void deleteTimeHistory(e)}
-              className="space-y-3 rounded-2xl border bg-card/70 p-5 shadow-sm"
+              className="space-y-3 rounded-2xl border bg-card/60 p-4"
             >
-              <h2 className="flex items-center gap-2 font-display text-lg font-semibold">
-                <MessageSquareOff className="size-4 text-destructive" /> Delete Specific History
+              <h2 className="flex items-center gap-2 font-display text-sm font-semibold">
+                <MessageSquareOff className="size-4 text-destructive" /> Delete Chat History
               </h2>
-              <p className="text-xs text-muted-foreground">
-                Delete messages by time range, topic, or matching text (you can also ask BuddyX in
-                chat).
-              </p>
               <div className="grid gap-2 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label htmlFor="del-from" className="text-xs">
-                    From time
-                  </Label>
-                  <Input
-                    id="del-from"
-                    type="datetime-local"
-                    value={fromDt}
-                    onChange={(e) => setFromDt(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="del-to" className="text-xs">
-                    To time
-                  </Label>
-                  <Input
-                    id="del-to"
-                    type="datetime-local"
-                    value={toDt}
-                    onChange={(e) => setToDt(e.target.value)}
-                  />
-                </div>
+                <Input
+                  id="del-from"
+                  aria-label="From time"
+                  type="datetime-local"
+                  value={fromDt}
+                  onChange={(e) => setFromDt(e.target.value)}
+                />
+                <Input
+                  id="del-to"
+                  aria-label="To time"
+                  type="datetime-local"
+                  value={toDt}
+                  onChange={(e) => setToDt(e.target.value)}
+                />
               </div>
               <select
                 aria-label="Filter topic for history deletion"
@@ -359,69 +445,25 @@ function BrainPage() {
                 Delete matching messages
               </Button>
             </form>
-
-            <div className="space-y-3 rounded-2xl border bg-card/70 p-5 shadow-sm">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="flex items-center gap-2 font-display text-lg font-semibold">
-                  <GraduationCap className="size-4 text-primary" /> Flashcards
-                </h2>
-                <Input
-                  className="max-w-40"
-                  aria-label="Flashcard subject"
-                  value={activeSubject}
-                  onChange={(e) => {
-                    setSubject(e.target.value);
-                    setCardIndex(0);
-                    setFlipped(false);
-                  }}
-                />
-              </div>
-              {currentCard ? (
-                <div className="space-y-3 rounded-xl border bg-background/70 p-4">
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <span>
-                      Card {(cardIndex % deck.length) + 1} of {deck.length} · {currentCard.subject}
-                    </span>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="size-6"
-                      aria-label="Delete flashcard"
-                      onClick={async () => {
-                        await supabase.from("flashcards").delete().eq("id", currentCard.id);
-                        void qc.invalidateQueries({ queryKey: ["flashcards"] });
-                      }}
-                    >
-                      <Trash2 className="size-3.5 text-destructive" />
-                    </Button>
-                  </div>
-                  <p className="min-h-14 text-sm font-medium">
-                    {flipped ? currentCard.answer : currentCard.question}
-                  </p>
-                  <div className="flex gap-2">
-                    <Button size="sm" variant="outline" onClick={() => setFlipped(!flipped)}>
-                      {flipped ? "Show question" : "Reveal answer"}
-                    </Button>
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        setCardIndex((i) => i + 1);
-                        setFlipped(false);
-                      }}
-                    >
-                      Next card
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <p className="text-sm text-muted-foreground">
-                  No flashcards for this subject yet. Ask BuddyX to create flashcards for any topic!
-                </p>
-              )}
-            </div>
           </section>
-        </div>
+        )}
       </div>
+
+      <VoiceQuizModal
+        open={voiceQuizOpen}
+        onClose={() => setVoiceQuizOpen(false)}
+        cards={flashcards.data ?? []}
+        srProgress={settings.srProgress}
+        onRateCard={async (cardId, nextEntry) => {
+          await change({
+            data: {
+              settings: { srProgress: { [cardId]: nextEntry } },
+              undo: false,
+            },
+          });
+          void qc.invalidateQueries({ queryKey: ["workspace"] });
+        }}
+      />
     </div>
   );
 }

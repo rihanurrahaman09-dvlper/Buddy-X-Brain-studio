@@ -2,21 +2,13 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import {
-  aiCalibrationSchema,
   defaultSettings,
+  mergeWorkspaceSettings,
+  partialSettingsSchema,
   safeMediaUrl,
   settingsSchema,
   snapshotVersions,
-  userInfoSchema,
 } from "./workspace";
-
-const partialSettingsSchema = settingsSchema
-  .omit({ userInfo: true, aiCalibration: true })
-  .partial()
-  .extend({
-    userInfo: userInfoSchema.partial().optional(),
-    aiCalibration: aiCalibrationSchema.partial().optional(),
-  });
 
 export const changeWorkspace = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -45,13 +37,7 @@ export const changeWorkspace = createServerFn({ method: "POST" })
         history = versions.slice(0, -1);
       }
     } else {
-      const patch = data.settings ?? {};
-      settings = settingsSchema.parse({
-        ...current,
-        ...patch,
-        userInfo: { ...current.userInfo, ...(patch.userInfo ?? {}) },
-        aiCalibration: { ...current.aiCalibration, ...(patch.aiCalibration ?? {}) },
-      });
+      settings = mergeWorkspaceSettings(current, data.settings ?? {});
       history = snapshotVersions(versions, current);
     }
     const { error } = await db
@@ -68,11 +54,11 @@ export const saveLibraryItem = createServerFn({ method: "POST" })
       .object({
         title: z.string().min(1).max(300),
         folder: z.string().trim().min(1).max(100),
-        kind: z.enum(["note", "video", "music", "link"]),
+        kind: z.enum(["image", "note", "video", "music", "link"]),
         content: z.string().max(100000).default(""),
         url: z
           .string()
-          .max(1_500_000)
+          .max(5_000_000)
           .refine((s) => s === "" || Boolean(safeMediaUrl(s)), "Invalid media URL")
           .default(""),
       })
@@ -85,18 +71,29 @@ export const saveLibraryItem = createServerFn({ method: "POST" })
       .select("id")
       .single();
     if (folderError) throw folderError;
-    const { data: item, error } = await context.supabase
-      .from("library_items")
-      .insert({
-        user_id: context.userId,
-        folder_id: folder.id,
-        title: data.title,
-        kind: data.kind,
-        content: data.content,
-        url: data.url,
-      })
-      .select()
-      .single();
+
+    const insertRow = async (rowKind: "image" | "note" | "video" | "music" | "link") =>
+      context.supabase
+        .from("library_items")
+        .insert({
+          user_id: context.userId,
+          folder_id: folder.id,
+          title: data.title,
+          kind: rowKind,
+          content: data.content,
+          url: data.url,
+        })
+        .select()
+        .single();
+
+    let { data: item, error } = await insertRow(data.kind);
+    if (
+      error &&
+      data.kind === "image" &&
+      (error.code === "23514" || /check/i.test(error.message ?? ""))
+    ) {
+      ({ data: item, error } = await insertRow("note"));
+    }
     if (error) throw error;
     return item;
   });

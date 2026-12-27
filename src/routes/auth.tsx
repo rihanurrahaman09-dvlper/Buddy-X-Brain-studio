@@ -6,8 +6,23 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { BuddyLogo } from "@/components/BuddyLogo";
+import { CO_FOUNDER_NAME, PUBLIC_FOUNDER_LABEL } from "@/lib/founder";
+import { readStoredBotGender, writeStoredBotGender } from "@/lib/voice-tts";
+import type { BotGender } from "@/lib/workspace";
+import {
+  buildDesktopCallbackUrl,
+  buildExternalAuthStartUrl,
+  captureDesktopAuthParams,
+  clearStoredDesktopTargets,
+  extractAuthTokensFromUrl,
+  getDesktopBridge,
+  readStoredDesktopTargets,
+  shouldForceAccountSelect,
+  stripAuthTokensFromSearch,
+} from "@/lib/desktop-auth";
 
 const OAUTH_CALLBACK_MESSAGE_TYPE = "BUDDYX_OAUTH_CALLBACK";
+const PENDING_VOICE_STORAGE_KEY = "buddyx:pending-bot-gender";
 
 export const Route = createFileRoute("/auth")({
   head: () => ({
@@ -31,8 +46,103 @@ function AuthPage() {
   const [busy, setBusy] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
   const [sent, setSent] = useState(false);
+  const [voiceChoice, setVoiceChoice] = useState<BotGender>("neutral");
   const navigate = useNavigate();
   const popupWatchRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
+  const autoAuthStartedRef = useRef(false);
+
+  function selectSignInVoice(gender: BotGender) {
+    setVoiceChoice(gender);
+    writeStoredBotGender(gender);
+    try {
+      window.localStorage.setItem(PENDING_VOICE_STORAGE_KEY, gender);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  useEffect(() => {
+    setVoiceChoice(readStoredBotGender());
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const startAuth = urlParams.get("start_auth") === "1";
+    const bridge = getDesktopBridge();
+
+    captureDesktopAuthParams(window.location.search, bridge);
+
+    const forceAccountSelect = shouldForceAccountSelect(window.location.search);
+
+    const checkAndReturnDesktop = async (
+      sessionParam?: { access_token: string; refresh_token: string } | null,
+    ) => {
+      if (bridge?.isDesktopApp || forceAccountSelect) return false;
+      const { callback } = readStoredDesktopTargets();
+      if (!callback) return false;
+      const session = sessionParam ?? (await supabase.auth.getSession()).data.session;
+      if (session) {
+        clearStoredDesktopTargets();
+        window.location.replace(buildDesktopCallbackUrl(callback, session, "/chat"));
+        return true;
+      }
+      return false;
+    };
+
+    const checkAndRestoreTokens = async (accessToken: string, refreshToken: string) => {
+      try {
+        const { data, error } = await supabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+        });
+        if (!error && data.session) {
+          const returned = await checkAndReturnDesktop(data.session);
+          if (returned) return;
+
+          const cleanSearch = stripAuthTokensFromSearch(window.location.search);
+          window.history.replaceState({}, document.title, `/chat${cleanSearch}`);
+          void navigate({ to: "/chat", replace: true });
+        }
+      } catch {
+        // ignore restoration errors
+      }
+    };
+
+    const { accessToken: qToken, refreshToken: qRefresh } = extractAuthTokensFromUrl(
+      window.location.search,
+      window.location.hash,
+    );
+    if (qToken && qRefresh) {
+      void checkAndRestoreTokens(qToken, qRefresh);
+    } else {
+      void (async () => {
+        if (forceAccountSelect && !bridge?.isDesktopApp) {
+          await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+          if (startAuth && !autoAuthStartedRef.current) {
+            autoAuthStartedRef.current = true;
+            void google();
+          }
+          return;
+        }
+        const returned = await checkAndReturnDesktop();
+        if (!returned && startAuth && !bridge?.isDesktopApp && !autoAuthStartedRef.current) {
+          autoAuthStartedRef.current = true;
+          void google();
+        }
+      })();
+    }
+
+    if (bridge?.onAuthCallback) {
+      const unsubscribe = bridge.onAuthCallback((callbackUrl) => {
+        const { accessToken: dToken, refreshToken: dRefresh } =
+          extractAuthTokensFromUrl(callbackUrl);
+        if (dToken && dRefresh) {
+          void checkAndRestoreTokens(dToken, dRefresh);
+        }
+      });
+      return () => {
+        if (typeof unsubscribe === "function") unsubscribe();
+      };
+    }
+  }, [navigate]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent<unknown>) => {
@@ -110,7 +220,7 @@ function AuthPage() {
       const { data, error } = await supabase.auth.signUp({
         email,
         password,
-        options: { emailRedirectTo: window.location.origin, data: { name } },
+        options: { emailRedirectTo: window.location.origin, data: { name: name.trim() } },
       });
       if (error) toast.error(error.message);
       else if (data.session) void navigate({ to: "/chat", replace: true });
@@ -118,13 +228,24 @@ function AuthPage() {
     } else {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
       if (error) toast.error(error.message);
-      else void navigate({ to: "/chat", replace: true });
+      else {
+        void navigate({ to: "/chat", replace: true });
+      }
     }
     setBusy(false);
   }
 
   async function google() {
     setGoogleBusy(true);
+    const bridge = getDesktopBridge();
+
+    if (bridge?.isDesktopApp && bridge?.openExternalAuth) {
+      bridge.openExternalAuth(buildExternalAuthStartUrl(window.location.origin));
+      toast.info("Finish Google sign-in in your browser to continue in BuddyX.");
+      setGoogleBusy(false);
+      return;
+    }
+
     const inIframe = window.self !== window.top;
     const redirectTo = `${window.location.origin}/auth/callback`;
 
@@ -132,6 +253,7 @@ function AuthPage() {
       provider: "google",
       options: {
         redirectTo,
+        queryParams: { prompt: "select_account" },
         skipBrowserRedirect: inIframe,
       },
     });
@@ -174,27 +296,34 @@ function AuthPage() {
   }
 
   return (
-    <main className="grid min-h-screen place-items-center px-4 buddy-bg">
-      <div className="buddy-panel-enter w-full max-w-sm rounded-3xl border bg-card/85 p-8 shadow-glow backdrop-blur-xl">
-        <div className="mb-6 flex items-center gap-3">
-          <BuddyLogo state="listening" size={44} />
-          <div>
-            <h1 className="font-display text-2xl font-bold">BuddyX</h1>
-            <p className="text-xs text-muted-foreground">
-              Co-founded with Tausif · AI that adapts.
-            </p>
-          </div>
+    <main className="grid min-h-dvh place-items-center px-4 py-8 buddy-bg">
+      <div className="buddy-panel-enter w-full max-w-sm rounded-3xl border border-border/80 bg-card/90 p-6 shadow-glow backdrop-blur-xl sm:p-7">
+        <div className="mb-6 flex flex-col items-center text-center">
+          <BuddyLogo state={googleBusy || busy ? "thinking" : "listening"} size={54} />
+          <h1 className="mt-3.5 font-display text-2xl font-bold tracking-tight">BuddyX</h1>
+          <p className="mt-1 text-xs text-muted-foreground">Personal voice &amp; AI workspace</p>
         </div>
+
         {sent ? (
-          <p className="text-sm">
-            Check your email to confirm your account, then come back and sign in.
-          </p>
+          <div className="space-y-3 rounded-2xl border bg-background/70 p-4 text-center text-sm">
+            <p>Check your email to confirm your account, then sign back in.</p>
+            <Button variant="outline" size="sm" onClick={() => setSent(false)}>
+              Back to sign in
+            </Button>
+          </div>
         ) : (
-          <form onSubmit={submit} className="space-y-4">
+          <form onSubmit={submit} className="space-y-3.5">
             {mode === "up" && (
               <div className="space-y-1.5">
-                <Label htmlFor="name">Your name</Label>
-                <Input id="name" required value={name} onChange={(e) => setName(e.target.value)} />
+                <Label htmlFor="name">Your full name</Label>
+                <Input
+                  id="name"
+                  className="h-10"
+                  placeholder="Enter your full name"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
               </div>
             )}
             <div className="space-y-1.5">
@@ -202,6 +331,8 @@ function AuthPage() {
               <Input
                 id="email"
                 type="email"
+                className="h-10"
+                placeholder="you@example.com"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -212,34 +343,65 @@ function AuthPage() {
               <Input
                 id="password"
                 type="password"
+                className="h-10"
+                placeholder="••••••••"
                 minLength={6}
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
               />
             </div>
-            <Button className="w-full" disabled={busy || googleBusy}>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs text-muted-foreground">BuddyX default voice</Label>
+              <div
+                className="grid grid-cols-3 gap-1.5"
+                role="group"
+                aria-label="BuddyX default voice"
+              >
+                {(["neutral", "male", "female"] as const).map((g) => (
+                  <Button
+                    key={g}
+                    type="button"
+                    size="sm"
+                    variant={voiceChoice === g ? "default" : "outline"}
+                    className="h-8 text-xs"
+                    onClick={() => selectSignInVoice(g)}
+                  >
+                    {g === "neutral" ? "Neutral" : g === "male" ? "Male" : "Female"}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <Button className="h-10 w-full rounded-xl" disabled={busy || googleBusy}>
               {mode === "up" ? "Create account" : "Sign in"}
             </Button>
+
+            <div className="relative py-1 text-center text-[11px] text-muted-foreground">
+              <span className="bg-card px-2">or</span>
+              <span className="absolute inset-x-0 top-1/2 -z-10 h-px bg-border/70" />
+            </div>
+
             <Button
               type="button"
               variant="outline"
               disabled={busy || googleBusy}
-              className="w-full border-[#747775] bg-[#FFFFFF] text-[#1F1F1F] hover:bg-[#f2f2f2]"
+              className="h-10 w-full rounded-xl border-[#747775]/40 bg-[#FFFFFF] text-[#1F1F1F] hover:bg-[#f2f2f2] hover:text-[#1F1F1F]"
               onClick={google}
             >
               <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24">
                 <path
                   fill="#4285F4"
-                  d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.170 3.56-8.82z"
+                  d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
                 />
                 <path
                   fill="#34A853"
-                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.160-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"
+                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"
                 />
                 <path
                   fill="#FBBC05"
-                  d="M5.27 14.29c-.25-.72-.38-1.490-.38-2.29s.14-1.57.38-2.29V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.98-3.09z"
+                  d="M5.27 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.98-3.09z"
                 />
                 <path
                   fill="#EA4335"
@@ -248,15 +410,31 @@ function AuthPage() {
               </svg>
               {googleBusy ? "Signing in with Google…" : "Continue with Google"}
             </Button>
+
             <button
               type="button"
-              className="w-full text-sm text-muted-foreground hover:text-foreground"
+              className="w-full pt-1 text-center text-xs text-muted-foreground transition-colors hover:text-foreground"
               onClick={() => setMode(mode === "in" ? "up" : "in")}
             >
-              {mode === "in" ? "New here? Create an account" : "Already have an account? Sign in"}
+              {mode === "in"
+                ? "New to BuddyX? Create an account"
+                : "Already have an account? Sign in"}
             </button>
           </form>
         )}
+
+        <div className="mt-5 rounded-2xl border border-border/60 bg-background/50 px-3 py-2 text-center text-[11px] text-muted-foreground">
+          <div className="space-y-0.5">
+            <p>
+              <span className="font-semibold text-foreground">Founder:</span>{" "}
+              <span className="font-medium text-foreground">{PUBLIC_FOUNDER_LABEL}</span>
+            </p>
+            <p>
+              <span className="font-semibold text-foreground">Co-Founder:</span>{" "}
+              <span className="font-medium text-foreground">{CO_FOUNDER_NAME}</span>
+            </p>
+          </div>
+        </div>
       </div>
     </main>
   );

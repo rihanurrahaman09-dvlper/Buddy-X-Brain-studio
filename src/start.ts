@@ -1,4 +1,5 @@
 import { createStart, createCsrfMiddleware, createMiddleware } from "@tanstack/react-start";
+import { getRequest } from "@tanstack/react-start/server";
 
 import { renderErrorPage } from "./lib/error-page";
 import { attachSupabaseAuth } from "@/integrations/supabase/auth-attacher";
@@ -11,6 +12,16 @@ const errorMiddleware = createMiddleware().server(async ({ next }) => {
       throw error;
     }
     console.error(error);
+    const req = getRequest();
+    const isServerFn = req?.url ? new URL(req.url).pathname.startsWith("/_serverFn") : false;
+    if (isServerFn) {
+      const msg = error instanceof Error ? error.message : "Server error";
+      const status = /unauthorized|invalid token|no authorization/i.test(msg) ? 401 : 500;
+      return new Response(JSON.stringify({ ok: false, error: msg }), {
+        status,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
     return new Response(renderErrorPage(), {
       status: 500,
       headers: { "content-type": "text/html; charset=utf-8" },

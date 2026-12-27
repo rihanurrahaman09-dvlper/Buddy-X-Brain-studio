@@ -3,30 +3,34 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import {
-  Download,
+  ChevronDown,
+  ChevronRight,
   FileUp,
   Folder,
   FolderPlus,
-  Music,
+  Link2,
   Play,
   Plus,
-  Trash2,
-  Volume2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { MediaPlayer } from "@/components/MediaPlayer";
+import { LibraryCategoryTabs, LibraryItemCard } from "@/components/LibraryItemCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { downloadText, readAloud } from "@/components/WorkspacePanels";
 import { useBuddyVoice } from "@/contexts/LiveVoiceContext";
 import { supabase } from "@/integrations/supabase/client";
+import {
+  countLibraryCategories,
+  filterLibraryByCategory,
+  type LibraryCategory,
+} from "@/lib/media-library";
+import { deriveLinkTitle, resolveLinkEmbed } from "@/lib/media-state";
 import { saveLibraryItem } from "@/lib/workspace.functions";
 import { defaultSettings, safeMediaUrl, settingsSchema } from "@/lib/workspace";
 
 export const Route = createFileRoute("/_authenticated/files/")({
-  head: () => ({ meta: [{ title: "Files & Folders — BuddyX" }] }),
+  head: () => ({ meta: [{ title: "Files & Media — BuddyX" }] }),
   component: FilesOverviewPage,
 });
 
@@ -39,12 +43,17 @@ function FilesOverviewPage() {
   const [newFolder, setNewFolder] = useState("");
   const [targetFolder, setTargetFolder] = useState("Notes");
   const [search, setSearch] = useState("");
+  const [category, setCategory] = useState<LibraryCategory>("all");
   const [showAdd, setShowAdd] = useState(false);
   const [title, setTitle] = useState("");
-  const [kind, setKind] = useState<"note" | "video" | "music" | "link">("note");
+  const [kind, setKind] = useState<"note" | "video" | "music" | "link" | "pdf">("note");
   const [content, setContent] = useState("");
   const [url, setUrl] = useState("");
+  const [quickLinkUrl, setQuickLinkUrl] = useState("");
+  const [quickLinkTitle, setQuickLinkTitle] = useState("");
+  const [quickLinkMode, setQuickLinkMode] = useState<"video" | "music">("video");
   const [busy, setBusy] = useState(false);
+  const [foldersOpen, setFoldersOpen] = useState(false);
 
   const workspace = useQuery({
     queryKey: ["workspace"],
@@ -77,6 +86,9 @@ function FilesOverviewPage() {
   });
 
   const settings = workspace.data ?? defaultSettings;
+  const allItems = items.data ?? [];
+  const counts = countLibraryCategories(allItems);
+  const visibleItems = filterLibraryByCategory(allItems, category, search);
 
   async function createFolder(e: React.FormEvent) {
     e.preventDefault();
@@ -103,19 +115,18 @@ function FilesOverviewPage() {
     if (!file) return;
 
     const folderName = targetFolder.trim() || "Uploads";
+    const isImage =
+      file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name);
     const isAudio = file.type.startsWith("audio/");
     const isVideo = file.type.startsWith("video/");
+    const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
     const isText =
       file.type.startsWith("text/") || /\.(txt|md|csv|json|ts|tsx|js|py|html)$/i.test(file.name);
 
-    if ((isAudio || isVideo) && file.size > 1_000_000) {
+    if (file.size > 2_400_000) {
       toast.error(
-        "Media files saved in folders must be under 1 MB (or save via HTTPS/YouTube URL).",
+        "Uploaded files saved in folders must be under 2.4 MB (or add media/PDF by HTTPS link).",
       );
-      return;
-    }
-    if (!isAudio && !isVideo && file.size > 1_000_000) {
-      toast.error("Uploaded files must be under 1 MB.");
       return;
     }
 
@@ -134,6 +145,16 @@ function FilesOverviewPage() {
               url: "",
             },
           });
+        } else if (isImage) {
+          await save({
+            data: {
+              title: file.name,
+              folder: folderName,
+              kind: "image",
+              content: `Image file (${Math.round(file.size / 1024)} KB)`,
+              url: safeMediaUrl(raw),
+            },
+          });
         } else if (isAudio || isVideo) {
           await save({
             data: {
@@ -142,6 +163,16 @@ function FilesOverviewPage() {
               kind: isAudio ? "music" : "video",
               content: "",
               url: raw,
+            },
+          });
+        } else if (isPdf) {
+          await save({
+            data: {
+              title: file.name,
+              folder: folderName,
+              kind: "note",
+              content: `PDF document (${Math.round(file.size / 1024)} KB)`,
+              url: safeMediaUrl(raw),
             },
           });
         } else {
@@ -174,15 +205,17 @@ function FilesOverviewPage() {
       <div className="mx-auto w-full max-w-6xl space-y-6">
         <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
           <div>
-            <h1 className="font-display text-2xl font-semibold">Files &amp; Folders</h1>
+            <h1 className="font-display text-2xl font-semibold">Files &amp; Media Library</h1>
             <p className="text-sm text-muted-foreground">
-              Every folder opens as its own dedicated page. Upload notes, audio, video, or links.
+              Images, Audio, Video, PDF documents, Notes &amp; Links neatly separated by category
+              and folder.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input
               ref={fileInputRef}
               type="file"
+              accept="image/*,audio/*,video/*,application/pdf,.pdf,text/*,.md,.txt,.csv,.json"
               className="hidden"
               onChange={handleUploadFile}
               aria-label="Upload file into folder"
@@ -191,7 +224,7 @@ function FilesOverviewPage() {
               <FileUp className="size-4" /> Upload file
             </Button>
             <Button onClick={() => setShowAdd(!showAdd)}>
-              <Plus className="size-4" /> Add note / media
+              <Plus className="size-4" /> Add item
             </Button>
           </div>
         </header>
@@ -205,7 +238,7 @@ function FilesOverviewPage() {
               <Label htmlFor="new-folder-name">Create a dedicated folder page</Label>
               <Input
                 id="new-folder-name"
-                placeholder="e.g. Physics, Music, Coding Notes"
+                placeholder="e.g. Physics, Music, PDF Books"
                 value={newFolder}
                 onChange={(e) => setNewFolder(e.target.value)}
               />
@@ -236,6 +269,104 @@ function FilesOverviewPage() {
           </div>
         </div>
 
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!quickLinkUrl.trim()) return;
+            const resolved = resolveLinkEmbed(quickLinkUrl);
+            if (!resolved) {
+              toast.error("Enter a valid https:// video or audio URL.");
+              return;
+            }
+            const effectiveMode: "video" | "music" =
+              resolved.kind === "audio" ? "music" : quickLinkMode;
+            voiceCtx.playMediaByLink(
+              quickLinkUrl,
+              effectiveMode,
+              quickLinkTitle.trim() || deriveLinkTitle(quickLinkUrl),
+            );
+          }}
+          className="space-y-2.5 rounded-2xl border bg-card/70 p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label
+              htmlFor="quick-media-link"
+              className="flex items-center gap-1.5 text-sm font-semibold"
+            >
+              <Link2 className="size-4 text-primary" /> Play or Save Video / Audio by Link
+            </Label>
+            <div className="flex items-center gap-1">
+              {(["video", "music"] as const).map((m) => (
+                <Button
+                  key={m}
+                  type="button"
+                  size="sm"
+                  variant={quickLinkMode === m ? "default" : "outline"}
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => setQuickLinkMode(m)}
+                >
+                  {m === "video" ? "Video" : "Audio"}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-[1.5fr_1fr_auto_auto]">
+            <Input
+              id="quick-media-link"
+              type="url"
+              placeholder="Paste YouTube, Vimeo, Drive, MP4, or MP3 link…"
+              value={quickLinkUrl}
+              onChange={(e) => setQuickLinkUrl(e.target.value)}
+            />
+            <Input
+              aria-label="Custom link title"
+              placeholder="Optional title"
+              value={quickLinkTitle}
+              onChange={(e) => setQuickLinkTitle(e.target.value)}
+            />
+            <Button type="submit" disabled={!quickLinkUrl.trim()}>
+              <Play className="size-4" /> Play
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy || !quickLinkUrl.trim()}
+              onClick={async () => {
+                const resolved = resolveLinkEmbed(quickLinkUrl);
+                if (!resolved) {
+                  toast.error("Enter a valid https:// video or audio URL.");
+                  return;
+                }
+                setBusy(true);
+                try {
+                  const effectiveKind: "video" | "music" =
+                    resolved.kind === "audio" ? "music" : quickLinkMode;
+                  await save({
+                    data: {
+                      title: quickLinkTitle.trim() || deriveLinkTitle(quickLinkUrl),
+                      folder: targetFolder.trim() || "Media",
+                      kind: effectiveKind,
+                      content: "",
+                      url: quickLinkUrl.trim(),
+                    },
+                  });
+                  await qc.invalidateQueries({ queryKey: ["library"] });
+                  await qc.invalidateQueries({ queryKey: ["folders"] });
+                  setQuickLinkUrl("");
+                  setQuickLinkTitle("");
+                  toast.success("Media link saved to library!");
+                } catch {
+                  toast.error("Could not save media link.");
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Save
+            </Button>
+          </div>
+        </form>
+
         {showAdd && (
           <form
             className="space-y-3 rounded-2xl border bg-card/80 p-5"
@@ -243,12 +374,17 @@ function FilesOverviewPage() {
               e.preventDefault();
               setBusy(true);
               try {
+                const dbKind = kind === "pdf" ? "link" : kind;
+                const finalTitle =
+                  kind === "pdf" && !title.toLowerCase().endsWith(".pdf")
+                    ? `${title.trim()}.pdf`
+                    : title;
                 await save({
                   data: {
-                    title,
+                    title: finalTitle,
                     folder: targetFolder.trim() || "Notes",
-                    kind,
-                    content,
+                    kind: dbKind,
+                    content: kind === "pdf" ? "PDF document link" : content,
                     url,
                   },
                 });
@@ -286,13 +422,22 @@ function FilesOverviewPage() {
                 value={kind}
                 onChange={(e) => {
                   const v = e.target.value;
-                  if (v === "note" || v === "video" || v === "music" || v === "link") setKind(v);
+                  if (
+                    v === "note" ||
+                    v === "video" ||
+                    v === "music" ||
+                    v === "link" ||
+                    v === "pdf"
+                  ) {
+                    setKind(v);
+                  }
                 }}
                 className="h-9 rounded-md border bg-background px-2.5 text-sm"
               >
                 <option value="note">Note</option>
+                <option value="music">Audio / Music</option>
                 <option value="video">Video</option>
-                <option value="music">Music / Audio</option>
+                <option value="pdf">PDF Link</option>
                 <option value="link">Link</option>
               </select>
             </div>
@@ -307,7 +452,7 @@ function FilesOverviewPage() {
             ) : (
               <Input
                 type="url"
-                placeholder="https://…"
+                placeholder={kind === "pdf" ? "https://…/document.pdf" : "https://…"}
                 required
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
@@ -320,128 +465,91 @@ function FilesOverviewPage() {
         )}
 
         <section className="space-y-3">
-          <h2 className="font-display text-lg font-semibold">Folders</h2>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {folders.data?.map((folder) => {
-              const count = (items.data ?? []).filter((i) => i.folder_id === folder.id).length;
-              return (
-                <Link
-                  key={folder.id}
-                  to="/files/$folderId"
-                  params={{ folderId: folder.id }}
-                  className="group flex items-center justify-between gap-3 rounded-2xl border bg-card/70 p-4 transition-all hover:border-primary/45 hover:bg-accent/60"
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-primary">
-                      <Folder className="size-5" />
+          <button
+            type="button"
+            aria-expanded={foldersOpen}
+            onClick={() => setFoldersOpen((prev) => !prev)}
+            className="flex w-full items-center justify-between rounded-xl border bg-card/60 px-3.5 py-2.5 text-left transition-colors hover:bg-accent/50"
+          >
+            <span className="flex items-center gap-2 font-display text-base font-semibold">
+              {foldersOpen ? (
+                <ChevronDown className="size-4 text-primary" />
+              ) : (
+                <ChevronRight className="size-4 text-primary" />
+              )}
+              Folders
+              <span className="text-xs font-normal text-muted-foreground">
+                ({folders.data?.length ?? 0})
+              </span>
+            </span>
+            <span className="text-xs text-muted-foreground">
+              {foldersOpen ? "Hide" : "Show folders"}
+            </span>
+          </button>
+          {foldersOpen && (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {folders.data?.map((folder) => {
+                const count = allItems.filter((i) => i.folder_id === folder.id).length;
+                return (
+                  <Link
+                    key={folder.id}
+                    to="/files/$folderId"
+                    params={{ folderId: folder.id }}
+                    className="group flex items-center justify-between gap-3 rounded-2xl border bg-card/70 p-4 transition-all hover:border-primary/45 hover:bg-accent/60"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-primary">
+                        <Folder className="size-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate font-semibold group-hover:text-primary">
+                          {folder.name}
+                        </p>
+                        <p className="text-xs text-muted-foreground">{count} item(s)</p>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <p className="truncate font-semibold group-hover:text-primary">
-                        {folder.name}
-                      </p>
-                      <p className="text-xs text-muted-foreground">{count} item(s)</p>
-                    </div>
-                  </div>
-                  <span className="text-xs font-medium text-primary">Open →</span>
-                </Link>
-              );
-            })}
-            {folders.data?.length === 0 && (
-              <p className="text-sm text-muted-foreground">
-                No folders yet. Create one above or upload a file!
-              </p>
-            )}
-          </div>
+                    <span className="text-xs font-medium text-primary">Open →</span>
+                  </Link>
+                );
+              })}
+              {folders.data?.length === 0 && (
+                <p className="text-sm text-muted-foreground">
+                  No folders yet. Create one above or upload a file!
+                </p>
+              )}
+            </div>
+          )}
         </section>
 
         <section className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-display text-lg font-semibold">All recent files &amp; media</h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <LibraryCategoryTabs active={category} counts={counts} onChange={setCategory} />
             <Input
               className="max-w-xs"
-              placeholder="Search all items…"
+              placeholder="Search items…"
+              aria-label="Search library items"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
           <div className="grid gap-4 md:grid-cols-2">
-            {(items.data ?? [])
-              .filter((i) => `${i.title} ${i.content}`.toLowerCase().includes(search.toLowerCase()))
-              .map((i) => (
-                <article key={i.id} className="space-y-2.5 rounded-2xl border bg-card/70 p-4">
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="min-w-0 break-words font-semibold">{i.title}</h3>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="size-7 shrink-0"
-                      aria-label={`Delete ${i.title}`}
-                      onClick={async () => {
-                        const r = await supabase.from("library_items").delete().eq("id", i.id);
-                        if (r.error) toast.error("Could not delete item.");
-                        else void qc.invalidateQueries({ queryKey: ["library"] });
-                      }}
-                    >
-                      <Trash2 className="size-4 text-destructive" />
-                    </Button>
-                  </div>
-                  {i.kind === "note" ? (
-                    <>
-                      <p className="line-clamp-4 whitespace-pre-wrap break-words text-sm text-muted-foreground">
-                        {i.content}
-                      </p>
-                      <div className="flex gap-1.5">
-                        <Button size="sm" variant="ghost" onClick={() => readAloud(i.content)}>
-                          <Volume2 className="size-3.5" /> Read
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => downloadText(`${i.title}.txt`, i.content)}
-                        >
-                          <Download className="size-3.5" /> Download
-                        </Button>
-                      </div>
-                    </>
-                  ) : i.kind === "link" ? (
-                    <a
-                      href={safeMediaUrl(i.url)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="break-all text-sm text-primary underline"
-                    >
-                      {i.url}
-                    </a>
-                  ) : (
-                    <div className="space-y-2">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          voiceCtx.setActiveMedia({
-                            query: i.title,
-                            media: i.kind === "music" ? "music" : "video",
-                            url: i.url,
-                          })
-                        }
-                      >
-                        {i.kind === "music" ? (
-                          <Music className="size-3.5" />
-                        ) : (
-                          <Play className="size-3.5" />
-                        )}
-                        Play in corner dock
-                      </Button>
-                      <MediaPlayer
-                        url={i.url}
-                        title={i.title}
-                        kind={i.kind === "music" ? "music" : "video"}
-                        large={settings.playerSize === "large"}
-                      />
-                    </div>
-                  )}
-                </article>
-              ))}
+            {visibleItems.map((i) => (
+              <LibraryItemCard
+                key={i.id}
+                item={i}
+                large={settings.playerSize === "large"}
+                onDelete={async (id) => {
+                  const r = await supabase.from("library_items").delete().eq("id", id);
+                  if (r.error) toast.error("Could not delete item.");
+                  else void qc.invalidateQueries({ queryKey: ["library"] });
+                }}
+              />
+            ))}
+            {visibleItems.length === 0 && (
+              <p className="text-sm text-muted-foreground">
+                No {category === "all" ? "" : `${category} `}items found yet.
+              </p>
+            )}
           </div>
         </section>
       </div>
