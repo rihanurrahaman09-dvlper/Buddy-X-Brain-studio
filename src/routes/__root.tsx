@@ -18,6 +18,7 @@ import { CornerTalkingBuddy } from "@/components/CornerTalkingBuddy";
 import { QuickCaptureModal } from "@/components/QuickCaptureModal";
 import { Toaster } from "@/components/ui/sonner";
 import { LiveVoiceProvider } from "@/contexts/LiveVoiceContext";
+import { VisionProvider } from "@/vision";
 import { supabase } from "@/integrations/supabase/client";
 import { applyThemeMood, readStoredThemeMood } from "@/lib/theme";
 import {
@@ -255,11 +256,13 @@ function RootComponent() {
     >
       <QueryClientProvider client={queryClient}>
         <LiveVoiceProvider>
-          {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
-          <Outlet />
-          <CornerTalkingBuddy />
-          <QuickCaptureModal />
-          <Toaster />
+          <VisionProvider>
+            {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
+            <Outlet />
+            <CornerTalkingBuddy />
+            <QuickCaptureModal />
+            <Toaster />
+          </VisionProvider>
         </LiveVoiceProvider>
       </QueryClientProvider>
     </ErrorBoundary>

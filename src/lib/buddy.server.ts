@@ -22,7 +22,12 @@ import { semanticSearchWorkspace } from "./embeddings.server";
 import { CO_FOUNDER_NAME, FOUNDER_NAME, isCreatorAccount } from "./founder";
 import { classifyLearningScope } from "./knowledge-scope";
 import { buildLanguageDirective } from "./language";
-import { isDuplicateMemoryContent, shouldAttemptAutoMemory } from "./memory-capture";
+import {
+  extractExplicitMemoryRequest,
+  isDuplicateMemoryContent,
+  isNewConversationIntent,
+  shouldAttemptAutoMemory,
+} from "./memory-capture";
 import { buildSimilarMediaQuery, formatLikedMediaMemory } from "./media-preferences";
 import {
   buildModelFallbackChain,
@@ -805,6 +810,15 @@ const buddyDeclarations: FunctionDeclaration[] = [
       required: ["command"],
     },
   },
+  {
+    name: "start_new_conversation",
+    description:
+      "Start a completely fresh new conversation/chat when the user says 'start a new conversation', 'new chat', 'start fresh', or 'reset chat'.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
 ];
 
 const functionTools: Tool[] = [{ functionDeclarations: buddyDeclarations }];
@@ -1086,8 +1100,50 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
     });
   }
 
+  const actions: BuddyAction[] = [];
+  const wantsFreshConversation = isNewConversationIntent(text);
+  const previousUserTurnText =
+    [...activeTopicMessages]
+      .reverse()
+      .find((m) => m.role === "user")
+      ?.content?.replace(/\n<!--actions:.*-->$/s, "") ?? null;
+
+  let instantMemoryNote = "";
+  if (!redactOwnerPrivateData) {
+    const explicitMem = extractExplicitMemoryRequest(text, previousUserTurnText);
+    if (explicitMem) {
+      const existingList = (memoriesR.data ?? []).map((m) => m.content);
+      const formatted = formatTaggedMemory(explicitMem.tag, explicitMem.content);
+      if (!isDuplicateMemoryContent(existingList, explicitMem.content)) {
+        const { error: memErr } = await db
+          .from("memories")
+          .insert({ content: formatted, user_id: userId });
+        if (!memErr) {
+          (memoriesR.data ??= []).push({
+            id: `mem-${Date.now()}`,
+            content: formatted,
+            created_at: new Date().toISOString(),
+          });
+          actions.push({
+            kind: "memory",
+            content: explicitMem.content,
+            tag: explicitMem.tag,
+          });
+          instantMemoryNote = `\nSYSTEM NOTE: The user asked to remember something and it has ALREADY been immediately saved to permanent memory: "${explicitMem.content}". Confirm warmly that you saved it to memory.`;
+        }
+      } else {
+        instantMemoryNote = `\nSYSTEM NOTE: The fact "${explicitMem.content}" is already saved in permanent memory. Confirm warmly that you already remember it.`;
+      }
+    }
+  }
+
+  if (wantsFreshConversation) {
+    topicId = null;
+    actions.push({ kind: "new_conversation" });
+  }
+
   const contents: Content[] = [
-    ...activeTopicMessages
+    ...(wantsFreshConversation ? [] : activeTopicMessages)
       .filter((m) => m.role === "user" || m.role === "assistant")
       .map((m) => ({
         role: m.role === "user" ? ("user" as const) : ("model" as const),
@@ -1097,7 +1153,8 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
     { role: "user", parts: currentUserParts },
   ];
 
-  const actions: BuddyAction[] = [];
+  const effectiveInstructions = `${instructions}${instantMemoryNote}${wantsFreshConversation ? "\nSYSTEM NOTE: The user just asked to start a new conversation. A fresh conversation has been started. Greet briefly and ask what they would like to talk about." : ""}\nMemory & conversation rules:\n- When the user says "remember this", "set it in memory", "save to memory", or shares any important lasting personal fact, preference, person, plan, or instruction, IMMEDIATELY call save_permanent_memory or save_memory (even if they did not explicitly ask to save it).\n- When the user asks to start a new conversation/chat/fresh start, IMMEDIATELY call start_new_conversation.`;
+
   let reply = "";
   const groundingLinks = new Map<string, string>();
   const modelTier = classifyChatModelTier(text, Boolean(attachment));
@@ -1129,7 +1186,7 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
               model: candidateModel,
               contents: reqContents,
               config: {
-                systemInstruction: instructions,
+                systemInstruction: effectiveInstructions,
                 tools: requestTools,
                 ...(toolConfig ? { toolConfig } : {}),
                 ...(thinkingConfig ? { thinkingConfig } : {}),
@@ -2339,6 +2396,12 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
             .parse(args);
           actions.push({ kind: "voice_control", command: a.command });
           result = { executed: true, command: a.command };
+        } else if (call.name === "start_new_conversation") {
+          topicId = null;
+          if (!actions.some((a) => a.kind === "new_conversation")) {
+            actions.push({ kind: "new_conversation" });
+          }
+          result = { started: true };
         } else {
           throw new Error("Unknown tool");
         }
@@ -2461,7 +2524,7 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
         contents: `User message: ${text.slice(0, 1200)}\nAssistant reply: ${reply.slice(0, 600)}\nExisting profile: name=${profile?.name ?? ""}, class=${currentSettings.userInfo.className}, school=${currentSettings.userInfo.school}, goals=${currentSettings.userInfo.goals}, language=${currentSettings.userInfo.preferredLanguage}\nAlready stored memories (DO NOT repeat or paraphrase any of these): ${JSON.stringify(existingList.slice(0, 15))}`,
         config: {
           systemInstruction:
-            "Automatically extract: (1) self-stated personal profile updates (name, nickname, className, school, goals, preferredLanguage), (2) up to 2 user-specific lasting personal facts/preferences/health schedules (durableMemories), (3) up to 2 user-specific study/exam/subject strengths or weaknesses (studyInsights), (4) up to 1 concrete user personal advice/do-or-dont (adviceRule), (5) up to 1 cross-chat personal commitment (chatTakeaway), and (6) ONLY if the user taught a strictly non-personal, general AI assistant behavioral principle helpful for EVERY user (zero names, zero emails, zero personal schedule/health/study info), put it in universalRule. NEVER extract generic trivia, news headlines, weather, or duplicates of Existing profile/memories. Return null/[] when nothing applies.",
+            "Proactively and automatically extract ANYTHING worth remembering about this user without waiting for them to say 'remember': (1) self-stated personal profile updates (name, nickname, className, school, goals, preferredLanguage), (2) up to 3 durableMemories — ANY lasting fact, preference, favorite, family/friend name, location, job, habit, project, schedule, plan, deadline, or instruction the user reveals or implies they want remembered, (3) up to 2 user-specific study/exam/subject strengths or weaknesses (studyInsights), (4) up to 1 concrete user personal advice/do-or-dont (adviceRule), (5) up to 1 cross-chat personal commitment (chatTakeaway), and (6) ONLY if the user taught a strictly non-personal general AI assistant behavioral principle helpful for EVERY user, put it in universalRule. NEVER extract generic trivia, news headlines, weather, or duplicates of Existing profile/memories. Return null/[] when nothing applies.",
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,

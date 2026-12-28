@@ -9,6 +9,12 @@ import {
   type VoiceTuning,
 } from "./workspace";
 
+export type ActiveVoiceTurn = {
+  role: "user" | "assistant";
+  text: string;
+  created_at?: string;
+};
+
 export type VoiceSessionAuth = {
   contextJson: string;
   db: SupabaseClient<Database>;
@@ -17,9 +23,16 @@ export type VoiceSessionAuth = {
   botGender: BotGender;
   voiceTuning: VoiceTuning;
   preferredLanguage: string;
+  activeTopicId: string | null;
+  activeTopicTitle: string | null;
+  activeTopicHistory: ActiveVoiceTurn[];
+  existingMemories: string[];
 };
 
-export async function authorizeVoiceSession(token: string): Promise<VoiceSessionAuth> {
+export async function authorizeVoiceSession(
+  token: string,
+  options: { topicId?: string | null } = {},
+): Promise<VoiceSessionAuth> {
   const rawUrl =
     process.env["SUPABASE_URL"] ||
     process.env["VITE_SUPABASE_URL"] ||
@@ -55,38 +68,82 @@ export async function authorizeVoiceSession(token: string): Promise<VoiceSession
   if (error || !data.user) throw new Error("Please sign in again before starting voice.");
   const userId = data.user.id;
   const userEmail = data.user.email ?? "";
-  const [profile, memories, reminders, tasks, ws, recentMsgs] = await Promise.all([
-    db.from("profiles").select("name,nickname").eq("id", userId).maybeSingle(),
-    db
-      .from("memories")
-      .select("id,content")
-      .eq("user_id", userId)
-      .order("created_at", { ascending: false })
-      .limit(50),
-    db
-      .from("reminders")
-      .select("id,title,due_at,recurrence")
-      .eq("user_id", userId)
-      .eq("done", false)
-      .order("due_at")
-      .limit(25),
-    db
-      .from("planner_tasks")
-      .select("title,day,done")
-      .eq("user_id", userId)
-      .order("day", { ascending: false })
-      .limit(30),
-    db.from("workspace_settings").select("settings").eq("user_id", userId).maybeSingle(),
-    db
-      .from("messages")
-      .select("role,content,created_at")
-      .eq("user_id", userId)
-      .order("created_at", { ascending: false })
-      .limit(18),
-  ]);
+  const requestedTopicId =
+    typeof options.topicId === "string" && options.topicId.trim().length > 0
+      ? options.topicId.trim()
+      : null;
+
+  const [profile, memories, reminders, tasks, ws, recentMsgs, activeTopicRow, activeTopicMsgs] =
+    await Promise.all([
+      db.from("profiles").select("name,nickname").eq("id", userId).maybeSingle(),
+      db
+        .from("memories")
+        .select("id,content")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(60),
+      db
+        .from("reminders")
+        .select("id,title,due_at,recurrence")
+        .eq("user_id", userId)
+        .eq("done", false)
+        .order("due_at")
+        .limit(25),
+      db
+        .from("planner_tasks")
+        .select("title,day,done")
+        .eq("user_id", userId)
+        .order("day", { ascending: false })
+        .limit(30),
+      db.from("workspace_settings").select("settings").eq("user_id", userId).maybeSingle(),
+      db
+        .from("messages")
+        .select("role,content,topic_id,created_at")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(18),
+      requestedTopicId
+        ? db
+            .from("topics")
+            .select("id,title")
+            .eq("id", requestedTopicId)
+            .eq("user_id", userId)
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      requestedTopicId
+        ? db
+            .from("messages")
+            .select("role,content,created_at")
+            .eq("topic_id", requestedTopicId)
+            .eq("user_id", userId)
+            .order("created_at", { ascending: false })
+            .limit(30)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
   for (const result of [profile, memories, reminders, tasks, ws, recentMsgs]) {
     if (result.error) throw new Error("Could not read your assistant context.");
   }
+
+  const validTopicId = activeTopicRow?.data?.id ?? null;
+  const activeTopicTitle = activeTopicRow?.data?.title ?? null;
+  const activeTopicHistory: ActiveVoiceTurn[] = validTopicId
+    ? [...(activeTopicMsgs?.data ?? [])]
+        .reverse()
+        .filter((m): m is typeof m & { role: "user" | "assistant" } => {
+          return m.role === "user" || m.role === "assistant";
+        })
+        .map((m) => ({
+          role: m.role,
+          text: m.content
+            .replace(/\n<!--actions:.*-->$/s, "")
+            .trim()
+            .slice(0, 500),
+          created_at: m.created_at,
+        }))
+        .filter((m) => m.text.length > 0)
+    : [];
+
   const settings = settingsSchema.parse(ws.data?.settings ?? defaultSettings);
   const personalMemories = (memories.data ?? []).filter(
     (m) => parseTaggedMemory(m.content).tag !== "UNIVERSAL",
@@ -95,6 +152,15 @@ export async function authorizeVoiceSession(token: string): Promise<VoiceSession
   const mergedUniversalRules = Array.from(
     new Set([...sharedUniversalRules, ...settings.aiCalibration.universalRules]),
   ).slice(0, 30);
+
+  const crossChatRecent = (recentMsgs.data ?? [])
+    .filter((m) => !validTopicId || m.topic_id !== validTopicId)
+    .slice(0, 8)
+    .reverse()
+    .map((m) => ({
+      role: m.role,
+      text: m.content.replace(/\n<!--actions:.*-->$/s, "").slice(0, 220),
+    }));
 
   const contextJson = JSON.stringify({
     name: profile.data?.nickname || profile.data?.name || "friend",
@@ -107,10 +173,8 @@ export async function authorizeVoiceSession(token: string): Promise<VoiceSession
     memories: personalMemories,
     reminders: reminders.data,
     tasks: tasks.data,
-    recentChats: (recentMsgs.data ?? []).map((m) => ({
-      role: m.role,
-      text: m.content.replace(/\n<!--actions:.*-->$/s, "").slice(0, 220),
-    })),
+    activeTopic: validTopicId ? { id: validTopicId, title: activeTopicTitle } : null,
+    recentOtherChats: crossChatRecent,
   });
   return {
     contextJson,
@@ -120,6 +184,10 @@ export async function authorizeVoiceSession(token: string): Promise<VoiceSession
     botGender: settings.botGender,
     voiceTuning: settings.voiceTuning,
     preferredLanguage: settings.userInfo.preferredLanguage.trim() || "English",
+    activeTopicId: validTopicId,
+    activeTopicTitle,
+    activeTopicHistory,
+    existingMemories: personalMemories.map((m) => m.content),
   };
 }
 
