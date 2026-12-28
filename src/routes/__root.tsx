@@ -17,20 +17,21 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { CornerTalkingBuddy } from "@/components/CornerTalkingBuddy";
 import { QuickCaptureModal } from "@/components/QuickCaptureModal";
 import { Toaster } from "@/components/ui/sonner";
+import { toast } from "sonner";
+import { onAuthStateChanged } from "firebase/auth";
+import { FirebaseAuthProvider } from "@/contexts/FirebaseAuthContext";
 import { LiveVoiceProvider } from "@/contexts/LiveVoiceContext";
 import { VisionProvider } from "@/vision";
-import { supabase } from "@/integrations/supabase/client";
+import { getFirebaseAuth, isFirebaseConfigured } from "@/lib/firebase";
+import { sanitizeUserErrorMessage } from "@/lib/user-messages";
 import { applyThemeMood, readStoredThemeMood } from "@/lib/theme";
 import {
-  buildDesktopCallbackUrl,
   captureDesktopAuthParams,
-  clearStoredDesktopTargets,
-  extractAuthTokensFromUrl,
+  extractDesktopAuthCallback,
   getDesktopBridge,
-  readStoredDesktopTargets,
-  shouldForceAccountSelect,
-  stripAuthTokensFromSearch,
+  isElectronDesktopEnvironment,
 } from "@/lib/desktop-auth";
+import { completeElectronDesktopCallback } from "@/lib/desktop-callback-handler";
 
 function NotFoundComponent() {
   return (
@@ -61,10 +62,10 @@ function ErrorComponent({ error, reset }: ErrorComponentProps) {
     reportLovableError(error, { boundary: "tanstack_root_error_component" });
   }, [error]);
 
-  const message =
-    error instanceof Error && error.message
-      ? error.message
-      : "Something went wrong on our end. You can try refreshing or head back home.";
+  const message = sanitizeUserErrorMessage(
+    error,
+    "Something went wrong on our end. You can try refreshing or head back home.",
+  );
 
   return (
     <main
@@ -129,11 +130,11 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       },
       {
         rel: "stylesheet",
-        href: "https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700&display=swap",
+        href: "https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Outfit:wght@500;600;700&display=swap",
       },
-      { rel: "icon", href: "/buddyx-logo.png", type: "image/png" },
+      { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
       { rel: "alternate icon", href: "/favicon.ico", type: "image/x-icon" },
-      { rel: "apple-touch-icon", href: "/buddyx-logo.png" },
+      { rel: "apple-touch-icon", href: "/buddyx-icon-192.png" },
       { rel: "manifest", href: "/manifest.json" },
     ],
   }),
@@ -171,76 +172,80 @@ function RootComponent() {
     const storedTheme = readStoredThemeMood();
     if (storedTheme) applyThemeMood(storedTheme);
     if (typeof window !== "undefined" && "serviceWorker" in navigator) {
-      void navigator.serviceWorker.register("/sw.js").catch(() => {});
+      if (import.meta.env.PROD) {
+        void navigator.serviceWorker.register("/sw.js").catch(() => {});
+      } else {
+        void navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+          .catch(() => {});
+        if ("caches" in window) {
+          void caches
+            .keys()
+            .then((keys) =>
+              Promise.all(
+                keys.filter((k) => k.startsWith("buddyx-shell-")).map((k) => caches.delete(k)),
+              ),
+            )
+            .catch(() => {});
+        }
+      }
     }
 
     const bridge = getDesktopBridge();
-
-    const maybeReturnToDesktop = (
-      session: { access_token: string; refresh_token: string } | null,
-    ) => {
-      if (
-        !session ||
-        bridge?.isDesktopApp ||
-        shouldForceAccountSelect(window.location.search) ||
-        window.location.pathname === "/auth/callback"
-      ) {
-        return false;
-      }
-      const { callback } = readStoredDesktopTargets();
-      if (!callback) return false;
-      clearStoredDesktopTargets();
-      window.location.replace(buildDesktopCallbackUrl(callback, session, "/chat"));
-      return true;
-    };
-
-    const restoreSessionFromUrl = async (rawUrl: string, hash = "") => {
-      const { accessToken, refreshToken, next } = extractAuthTokensFromUrl(rawUrl, hash);
-      if (!accessToken || !refreshToken) return false;
-      try {
-        const { data, error } = await supabase.auth.setSession({
-          access_token: accessToken,
-          refresh_token: refreshToken,
-        });
-        if (!error && data.session) {
-          const cleanSearch = stripAuthTokensFromSearch(window.location.search);
-          const targetPath = next && next.startsWith("/") ? next : "/chat";
-          window.history.replaceState({}, document.title, `${targetPath}${cleanSearch}`);
-          await queryClient.invalidateQueries();
-          await router.navigate({ to: targetPath as "/chat", replace: true });
-          return true;
-        }
-      } catch {
-        // ignore token restore errors
-      }
-      return false;
-    };
-
-    void (async () => {
-      try {
-        const restored = await restoreSessionFromUrl(window.location.search, window.location.hash);
-        if (restored) return;
-        const { data } = await supabase.auth.getSession();
-        maybeReturnToDesktop(data.session);
-      } catch {
-        // ignore
-      }
-    })();
-
-    const unsubscribeBridge = bridge?.onAuthCallback?.((callbackUrl) => {
-      void restoreSessionFromUrl(callbackUrl);
-    });
-
-    const { data } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
-      if (event === "SIGNED_IN" && maybeReturnToDesktop(session)) {
+    const handleDesktopCallbackUrl = async (urlOrSearch: string, hash = "") => {
+      const result = await completeElectronDesktopCallback(urlOrSearch, hash, {
+        stripCurrentUrl: true,
+      });
+      if (result.status === "ignored") return;
+      if (result.status === "authenticated") {
+        window.dispatchEvent(new CustomEvent("buddyx:desktop-auth-completed", { detail: result }));
+        void queryClient.invalidateQueries();
+        void router.invalidate();
+        toast.success("Signed in with Google");
+        void router.navigate({ to: result.nextPath as never, replace: true });
         return;
       }
+      window.dispatchEvent(new CustomEvent("buddyx:desktop-auth-error", { detail: result }));
+      toast.error(result.message);
+    };
+
+    const unsubscribeBridge =
+      typeof bridge?.onAuthCallback === "function"
+        ? bridge.onAuthCallback((callbackUrl) => {
+            void handleDesktopCallbackUrl(callbackUrl);
+          })
+        : undefined;
+
+    if (typeof window !== "undefined" && isElectronDesktopEnvironment(bridge)) {
+      const parsedLocation = extractDesktopAuthCallback(
+        window.location.search,
+        window.location.hash,
+      );
+      if (parsedLocation.idToken || parsedLocation.oauthAccessToken) {
+        void handleDesktopCallbackUrl(window.location.search, window.location.hash);
+      }
+    }
+
+    if (!isFirebaseConfigured) {
+      return () => {
+        if (typeof unsubscribeBridge === "function") unsubscribeBridge();
+      };
+    }
+    let lastUid: string | null | undefined = undefined;
+    const unsubscribe = onAuthStateChanged(getFirebaseAuth(), (user) => {
+      const nextUid = user?.uid ?? null;
+      if (lastUid === undefined) {
+        lastUid = nextUid;
+        return;
+      }
+      if (nextUid === lastUid) return;
+      lastUid = nextUid;
       void router.invalidate();
-      if (event !== "SIGNED_OUT") void queryClient.invalidateQueries();
+      if (nextUid) void queryClient.invalidateQueries();
     });
     return () => {
-      data.subscription.unsubscribe();
+      unsubscribe();
       if (typeof unsubscribeBridge === "function") unsubscribeBridge();
     };
   }, [router, queryClient]);
@@ -255,15 +260,17 @@ function RootComponent() {
       }}
     >
       <QueryClientProvider client={queryClient}>
-        <LiveVoiceProvider>
-          <VisionProvider>
-            {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
-            <Outlet />
-            <CornerTalkingBuddy />
-            <QuickCaptureModal />
-            <Toaster />
-          </VisionProvider>
-        </LiveVoiceProvider>
+        <FirebaseAuthProvider>
+          <LiveVoiceProvider>
+            <VisionProvider>
+              {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
+              <Outlet />
+              <CornerTalkingBuddy />
+              <QuickCaptureModal />
+              <Toaster />
+            </VisionProvider>
+          </LiveVoiceProvider>
+        </FirebaseAuthProvider>
       </QueryClientProvider>
     </ErrorBoundary>
   );

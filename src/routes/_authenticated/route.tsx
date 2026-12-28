@@ -22,10 +22,11 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  Moon,
   Phone,
   ScanFace,
   Settings,
-  Sparkles,
+  Sun,
   Timer,
   Video,
   WifiOff,
@@ -43,13 +44,21 @@ import {
   writeStoredFollowUps,
 } from "@/contexts/LiveVoiceContext";
 import { useDeviceMode } from "@/hooks/use-device";
-import { supabase } from "@/integrations/supabase/client";
+import { sanitizeInternalNextPath } from "@/lib/desktop-auth";
+import { signOutFirebase, waitForFirebaseAuth } from "@/lib/firebase-auth";
+import { getUserProfile } from "@/lib/firebase-profile";
+import {
+  claimActiveReminder,
+  fetchActiveReminders,
+  fetchFolders,
+  fetchWorkspaceSettings,
+} from "@/lib/firestore-client";
 import { formatFounderLine } from "@/lib/founder";
 import { writeStoredPreferredLanguage } from "@/lib/language";
 import { readCachedAlarms, writeCachedAlarms } from "@/lib/offline-store";
 import { applyThemeMood, readStoredThemeMood } from "@/lib/theme";
 import { changeWorkspace } from "@/lib/workspace.functions";
-import { defaultSettings, nextReminder, settingsSchema, type BotGender } from "@/lib/workspace";
+import { defaultSettings, nextReminder, type BotGender } from "@/lib/workspace";
 
 const PENDING_VOICE_STORAGE_KEY = "buddyx:pending-bot-gender";
 
@@ -78,21 +87,39 @@ export const Route = createFileRoute("/_authenticated")({
         params.get("start_auth") === "1" ||
         params.get("desktop_callback") ||
         params.get("desktop_redirect") ||
+        params.get("id_token") ||
+        params.get("oauth_access_token") ||
         params.get("access_token") ||
         params.get("token") ||
-        params.get("auth_token")
+        params.get("auth_token") ||
+        (params.get("state") && params.get("error"))
       ) {
         return redirect({
           to: "/auth",
           search: Object.fromEntries(params.entries()) as never,
         });
       }
+      const normalizedSearch = rawSearch
+        ? rawSearch.startsWith("?")
+          ? rawSearch
+          : `?${rawSearch}`
+        : "";
+      const intendedPath = sanitizeInternalNextPath(
+        `${location.pathname}${normalizedSearch}`,
+        "/chat",
+      );
+      if (intendedPath !== "/chat" && intendedPath !== "/") {
+        return redirect({
+          to: "/auth",
+          search: { next: intendedPath } as never,
+        });
+      }
       return redirect({ to: "/auth" });
     };
 
     try {
-      const { data } = await supabase.auth.getSession();
-      if (!data.session?.user) throw redirectToAuth();
+      const user = await waitForFirebaseAuth();
+      if (!user) throw redirectToAuth();
     } catch (error) {
       if (isRedirect(error)) throw error;
       throw redirectToAuth();
@@ -125,6 +152,9 @@ function AuthenticatedShell() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [filesFoldersOpen, setFilesFoldersOpen] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [localTheme, setLocalTheme] = useState<"light" | "dark">(() =>
+    readStoredThemeMood() === "light" ? "light" : "dark",
+  );
   const alarming = useRef(false);
   const pendingVoiceSyncedRef = useRef(false);
   const volumeSyncedRef = useRef(false);
@@ -132,47 +162,41 @@ function AuthenticatedShell() {
   const profile = useQuery({
     queryKey: ["profile"],
     queryFn: async () => {
-      const r = await supabase.from("profiles").select("*").maybeSingle();
-      if (r.error) throw r.error;
-      return r.data;
+      const user = await waitForFirebaseAuth();
+      if (!user) return null;
+      return getUserProfile(user.uid);
     },
   });
 
   const workspace = useQuery({
     queryKey: ["workspace"],
-    queryFn: async () => {
-      const r = await supabase.from("workspace_settings").select("settings").maybeSingle();
-      if (r.error) throw r.error;
-      return settingsSchema.parse(r.data?.settings ?? defaultSettings);
-    },
+    queryFn: fetchWorkspaceSettings,
   });
 
   const folders = useQuery({
     queryKey: ["folders"],
-    queryFn: async () => {
-      const r = await supabase.from("folders").select("id,name").order("name");
-      if (r.error) throw r.error;
-      return r.data;
-    },
+    queryFn: fetchFolders,
   });
 
   const reminders = useQuery({
     queryKey: ["reminders"],
-    queryFn: async () => {
-      const r = await supabase.from("reminders").select("*").eq("done", false).order("due_at");
-      if (r.error) throw r.error;
-      return r.data;
-    },
+    queryFn: fetchActiveReminders,
   });
 
   const authUser = useQuery({
     queryKey: ["auth-user"],
     staleTime: 10 * 60_000,
     queryFn: async () => {
-      const s = await supabase.auth.getSession();
-      if (s.data.session?.user) return s.data.session.user;
-      const r = await supabase.auth.getUser();
-      return r.data.user;
+      const user = await waitForFirebaseAuth();
+      if (!user) return null;
+      return {
+        id: user.uid,
+        uid: user.uid,
+        email: user.email,
+        emailVerified: user.emailVerified,
+        displayName: user.displayName,
+        photoURL: user.photoURL,
+      };
     },
   });
 
@@ -210,12 +234,9 @@ function AuthenticatedShell() {
   }, [setAuthenticated]);
 
   useEffect(() => {
-    const resolvedTheme = workspace.data?.theme ?? readStoredThemeMood();
-    if (resolvedTheme) {
-      applyThemeMood(resolvedTheme);
-    } else {
-      applyThemeMood(settings.theme);
-    }
+    const resolvedTheme = workspace.data?.theme ?? readStoredThemeMood() ?? settings.theme;
+    applyThemeMood(resolvedTheme);
+    setLocalTheme(resolvedTheme === "light" ? "light" : "dark");
     setAvatarKind(settings.avatarKind);
     setAnimeCharacterId(settings.animeCharacterId);
     setAvatarStyle(settings.robotStyle);
@@ -351,14 +372,8 @@ function AuthenticatedShell() {
         for (const r of reminders.data ?? []) {
           if (new Date(r.due_at).getTime() > Date.now()) continue;
           const next = nextReminder(r.due_at, r.recurrence);
-          const result = await supabase
-            .from("reminders")
-            .update(next ? { due_at: next } : { done: true })
-            .eq("id", r.id)
-            .eq("due_at", r.due_at)
-            .eq("done", false)
-            .select("id");
-          if (result.error || !result.data?.length) continue;
+          const claimed = await claimActiveReminder(r.id, r.due_at, next);
+          if (!claimed) continue;
           triggerAlarm({
             id: r.id,
             title: r.title,
@@ -377,9 +392,22 @@ function AuthenticatedShell() {
     return () => clearInterval(id);
   }, [reminders.data, qc, triggerAlarm]);
 
+  function toggleThemeQuick() {
+    const nextTheme = localTheme === "light" ? "dark" : "light";
+    setLocalTheme(nextTheme);
+    applyThemeMood(nextTheme);
+    const prev = qc.getQueryData<typeof settings>(["workspace"]);
+    if (prev) {
+      qc.setQueryData(["workspace"], { ...prev, theme: nextTheme });
+    }
+    void updateWsFn({ data: { settings: { theme: nextTheme }, undo: false } })
+      .then((next) => qc.setQueryData(["workspace"], next))
+      .catch(() => {});
+  }
+
   async function signOut() {
     voiceCtx.stopVoice();
-    await supabase.auth.signOut();
+    await signOutFirebase();
     await qc.cancelQueries();
     qc.clear();
     void navigate({ to: "/auth", replace: true });
@@ -449,13 +477,13 @@ function AuthenticatedShell() {
                   <Link
                     to={item.to}
                     onClick={() => setDrawerOpen(false)}
-                    className={`flex min-w-0 flex-1 items-center gap-2.5 whitespace-nowrap rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+                    className={`flex min-w-0 flex-1 items-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-2 text-sm transition-colors ${
                       active
-                        ? "bg-primary text-primary-foreground shadow-sm"
-                        : "text-foreground/85 hover:bg-accent/70 hover:text-accent-foreground"
+                        ? "bg-accent font-medium text-foreground"
+                        : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
                     }`}
                   >
-                    <Icon className="size-4 shrink-0" />
+                    <Icon className={`size-4 shrink-0 ${active ? "text-primary" : ""}`} />
                     <span className="truncate">{item.label}</span>
                   </Link>
                   {isFilesWithFolders && (
@@ -534,9 +562,9 @@ function AuthenticatedShell() {
               <Phone className="size-3.5 text-primary" /> Talk with BuddyX
             </Button>
           ) : (
-            <div className="flex items-center justify-between rounded-xl border border-primary/30 bg-primary/10 px-2.5 py-1.5 text-xs">
-              <span className="flex items-center gap-1.5 font-medium text-primary">
-                <Sparkles className="size-3.5" /> Voice active
+            <div className="flex items-center justify-between rounded-lg bg-accent/60 px-2.5 py-1.5 text-xs">
+              <span className="flex items-center gap-1.5 font-medium text-foreground">
+                <Phone className="size-3.5 text-primary" /> Voice active
               </span>
               <Button
                 size="sm"
@@ -549,11 +577,6 @@ function AuthenticatedShell() {
             </div>
           )}
 
-          <div className="rounded-xl bg-muted/60 px-3 py-2 text-[11px] leading-snug text-muted-foreground">
-            <span className="font-semibold text-foreground">Founders:</span>{" "}
-            {founderInfo.primaryFounder} &amp; {founderInfo.coFounder}
-          </div>
-
           <div className="flex items-center justify-between gap-2 px-1 pt-1">
             <div className="min-w-0">
               <p className="truncate text-sm font-medium">{displayName}</p>
@@ -563,16 +586,35 @@ function AuthenticatedShell() {
                 </p>
               )}
             </div>
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Sign out"
-              title="Sign out"
-              onClick={() => void signOut()}
-            >
-              <LogOut className="size-4" />
-            </Button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-8"
+                aria-label={
+                  localTheme === "light" ? "Switch to dark theme" : "Switch to light theme"
+                }
+                title={localTheme === "light" ? "Dark theme" : "Light theme"}
+                onClick={toggleThemeQuick}
+              >
+                {localTheme === "light" ? <Moon className="size-4" /> : <Sun className="size-4" />}
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-8"
+                aria-label="Sign out"
+                title="Sign out"
+                onClick={() => void signOut()}
+              >
+                <LogOut className="size-4" />
+              </Button>
+            </div>
           </div>
+
+          <p className="px-1 text-[10px] text-muted-foreground/70">
+            {founderInfo.primaryFounder} &amp; {founderInfo.coFounder}
+          </p>
         </div>
       </aside>
 
@@ -633,7 +675,7 @@ function AuthenticatedShell() {
         )}
 
         {!isOnline && (
-          <div className="flex shrink-0 items-center justify-center gap-2 border-b bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300">
+          <div className="flex shrink-0 items-center justify-center gap-2 border-b bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
             <WifiOff className="size-3.5 shrink-0" />
             <span>
               Offline fallback active — local wake word, timer, alarms &amp; task capture continue.

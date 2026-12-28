@@ -1,13 +1,29 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
-import { supabase } from "@/integrations/supabase/client";
+import { useEffect, useRef, useState } from "react";
 import { BuddyOrb } from "@/components/BuddyOrb";
-
 import {
-  buildDesktopCallbackUrl,
   clearStoredDesktopTargets,
+  extractDesktopAuthCallback,
+  getDesktopBridge,
+  isElectronDesktopEnvironment,
   readStoredDesktopTargets,
+  stripAuthParamsFromCurrentUrl,
 } from "@/lib/desktop-auth";
+import {
+  buildDesktopHandoffUrls,
+  completeElectronDesktopCallback,
+  deliverDesktopAuthResult,
+  mapDesktopErrorToFriendlyMessage,
+} from "@/lib/desktop-callback-handler";
+import {
+  clearPendingWebGoogleRedirect,
+  completeGoogleRedirectSignIn,
+  getFriendlyFirebaseAuthError,
+  readPendingWebGoogleRedirect,
+  resolveWebRedirectTargetPath,
+  signOutFirebase,
+  waitForFirebaseAuth,
+} from "@/lib/firebase-auth";
 
 export const OAUTH_CALLBACK_MESSAGE_TYPE = "BUDDYX_OAUTH_CALLBACK";
 
@@ -19,83 +35,108 @@ export const Route = createFileRoute("/auth_/callback")({
 function AuthCallbackPage() {
   const navigate = useNavigate();
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [desktopDeepLink, setDesktopDeepLink] = useState<string | null>(null);
+  const [handoffUrls, setHandoffUrls] = useState<{
+    deepLinkUrl: string;
+    localCallbackUrl: string | null;
+  } | null>(null);
+  const initialExtractedRef = useRef<ReturnType<typeof extractDesktopAuthCallback> | null>(null);
+  const initialTargetsRef = useRef<ReturnType<typeof readStoredDesktopTargets> | null>(null);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-    const code = params.get("code");
-    const error = params.get("error") ?? hashParams.get("error");
-    const errorDescription = params.get("error_description") ?? hashParams.get("error_description");
-
-    if (window.opener && window.opener !== window) {
-      window.opener.postMessage(
-        {
-          type: OAUTH_CALLBACK_MESSAGE_TYPE,
-          code,
-          error,
-          errorDescription,
-          hash: window.location.hash,
-        },
-        window.location.origin,
+    const bridge = getDesktopBridge();
+    const isElectronApp = isElectronDesktopEnvironment(bridge);
+    if (!initialExtractedRef.current) {
+      initialExtractedRef.current = extractDesktopAuthCallback(
+        window.location.search,
+        window.location.hash,
       );
-      window.close();
-      return;
     }
-
-    if (error) {
-      setErrorMessage(errorDescription || error);
-      return;
+    if (!initialTargetsRef.current) {
+      initialTargetsRef.current = readStoredDesktopTargets();
     }
+    const extracted = initialExtractedRef.current;
+    const targetNextPath = resolveWebRedirectTargetPath(
+      window.location.search,
+      readPendingWebGoogleRedirect(),
+      extracted.next || "/chat",
+    );
 
     let active = true;
     void (async () => {
       try {
-        const { callback: desktopCallback, redirect: desktopRedirect } = readStoredDesktopTargets();
-        clearStoredDesktopTargets();
-
-        const { data, error: sessionError } = await supabase.auth.getSession();
-        if (!active) return;
-        if (sessionError) {
-          setErrorMessage(sessionError.message);
-          return;
-        }
-
-        let session = data.session;
-        if (!session && code) {
-          const { data: exchanged, error: exchangeError } =
-            await supabase.auth.exchangeCodeForSession(code);
+        if (isElectronApp && (extracted.idToken || extracted.oauthAccessToken || extracted.error)) {
+          const result = await completeElectronDesktopCallback(
+            window.location.search,
+            window.location.hash,
+            { stripCurrentUrl: true },
+          );
           if (!active) return;
-          if (exchangeError || !exchanged.session) {
-            setErrorMessage(exchangeError?.message || "Could not complete Google sign-in.");
+          if (result.status === "authenticated") {
+            void navigate({ to: result.nextPath as never, replace: true });
             return;
           }
-          session = exchanged.session;
+          if (result.status === "error") {
+            setErrorMessage(result.message);
+            return;
+          }
         }
 
-        if (session) {
-          if (desktopCallback) {
-            window.location.replace(buildDesktopCallbackUrl(desktopCallback, session, "/chat"));
-            return;
-          }
-          if (desktopRedirect) {
-            const deepLinkUrl = buildDesktopCallbackUrl(desktopRedirect, session, "/chat");
-            setDesktopDeepLink(deepLinkUrl);
-            try {
-              window.location.replace(deepLinkUrl);
-            } catch {
-              // ignore
-            }
-            return;
-          }
-          void navigate({ to: "/chat", replace: true });
+        if (extracted.error) {
+          clearPendingWebGoogleRedirect();
+          stripAuthParamsFromCurrentUrl();
+          setErrorMessage(
+            mapDesktopErrorToFriendlyMessage(extracted.error, extracted.errorDescription),
+          );
           return;
         }
 
-        setErrorMessage("No sign-in session was returned. Please try again.");
+        const redirectResult = await completeGoogleRedirectSignIn();
+        if (!active) return;
+        if (redirectResult) {
+          clearPendingWebGoogleRedirect();
+          const targets = initialTargetsRef.current ?? readStoredDesktopTargets();
+          if (!isElectronApp && (targets.callback || targets.redirect)) {
+            if (!redirectResult.idToken && !redirectResult.oauthAccessToken) {
+              setErrorMessage(
+                "Google sign-in did not return an OAuth credential for BuddyX Desktop. Please try again.",
+              );
+              return;
+            }
+            const urls = buildDesktopHandoffUrls({
+              idToken: redirectResult.idToken,
+              oauthAccessToken: redirectResult.oauthAccessToken,
+              callbackTarget: targets.callback,
+              redirectTarget: targets.redirect,
+              state: targets.state,
+              next: extracted.next || "/chat",
+            });
+            clearStoredDesktopTargets();
+            stripAuthParamsFromCurrentUrl();
+            await signOutFirebase().catch(() => {});
+            if (!active) return;
+            setHandoffUrls({
+              deepLinkUrl: urls.deepLinkUrl,
+              localCallbackUrl: urls.localCallbackUrl,
+            });
+            deliverDesktopAuthResult(urls);
+            return;
+          }
+          void navigate({ to: targetNextPath as never, replace: true });
+          return;
+        }
+
+        const user = await waitForFirebaseAuth();
+        if (!active) return;
+        clearPendingWebGoogleRedirect();
+        if (user) {
+          void navigate({ to: targetNextPath as never, replace: true });
+          return;
+        }
+        setErrorMessage("No active sign-in session was found. Please sign in again.");
       } catch (err) {
         if (!active) return;
-        setErrorMessage(err instanceof Error ? err.message : "Google sign-in failed.");
+        clearPendingWebGoogleRedirect();
+        setErrorMessage(getFriendlyFirebaseAuthError(err));
       }
     })();
 
@@ -108,21 +149,31 @@ function AuthCallbackPage() {
     <main className="grid min-h-screen place-items-center bg-background px-4 text-foreground buddy-bg">
       <div className="w-full max-w-sm rounded-3xl border bg-card/80 p-8 text-center shadow-glow backdrop-blur-xl">
         <div className="mb-4 flex justify-center">
-          <BuddyOrb talking={!errorMessage && !desktopDeepLink} />
+          <BuddyOrb talking={!errorMessage} />
         </div>
-        {desktopDeepLink ? (
-          <div className="space-y-4">
-            <h1 className="font-display text-xl font-semibold">Signed in!</h1>
-            <p className="text-sm text-muted-foreground">
-              Click here to open BuddyXBrain Desktop App.
+        {handoffUrls ? (
+          <>
+            <h1 className="font-display text-xl font-semibold">Return to BuddyX Desktop</h1>
+            <p className="mt-2 text-sm text-muted-foreground">
+              Google sign-in succeeded. Open BuddyX Desktop to finish connecting your account.
             </p>
-            <a
-              href={desktopDeepLink}
-              className="inline-flex h-11 w-full items-center justify-center rounded-xl bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg transition-colors hover:bg-primary/90"
-            >
-              Open BuddyXBrain
-            </a>
-          </div>
+            <div className="mt-6 flex flex-col gap-2">
+              <a
+                href={handoffUrls.deepLinkUrl}
+                className="inline-flex h-9 items-center justify-center rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+              >
+                Open BuddyX Desktop
+              </a>
+              {handoffUrls.localCallbackUrl && (
+                <a
+                  href={handoffUrls.localCallbackUrl}
+                  className="inline-flex h-9 items-center justify-center rounded-md border border-input bg-background px-4 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                >
+                  Complete via local desktop callback
+                </a>
+              )}
+            </div>
+          </>
         ) : errorMessage ? (
           <>
             <h1 className="font-display text-xl font-semibold">Sign-in didn&apos;t finish</h1>

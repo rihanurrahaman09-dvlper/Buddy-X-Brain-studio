@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
+import { sanitizeUserErrorMessage } from "@/lib/user-messages";
 import ReactMarkdown from "react-markdown";
 import {
   Bell,
@@ -13,6 +14,7 @@ import {
   Folder,
   History,
   ImagePlus,
+  Loader2,
   MessageSquare,
   Mic,
   MicOff,
@@ -51,7 +53,15 @@ import { downloadText } from "@/components/WorkspacePanels";
 import { useBuddyVoice } from "@/contexts/LiveVoiceContext";
 import { useAdaptiveVoice } from "@/hooks/useAdaptiveVoice";
 import { useDeviceMode } from "@/hooks/use-device";
-import { supabase } from "@/integrations/supabase/client";
+import { getCurrentFirebaseIdToken, waitForFirebaseAuth } from "@/lib/firebase-auth";
+import { getUserProfile } from "@/lib/firebase-profile";
+import {
+  fetchMessagesByTopic,
+  fetchTopics,
+  fetchWorkspaceSettings,
+  removeMessage,
+  removeTopic,
+} from "@/lib/firestore-client";
 import { sendToBuddy, transcribeSpeechAudio } from "@/lib/buddy.functions";
 import type { ChatAttachment } from "@/lib/buddy.server";
 import { parseGameNavigationFromText } from "@/lib/buddy-games";
@@ -78,7 +88,7 @@ import {
 } from "@/lib/voice-turn";
 import { stopBuddyTts } from "@/lib/voice-tts";
 import { shouldFallbackToMicWake } from "@/lib/wake-word";
-import { defaultSettings, settingsSchema, type BuddyAction } from "@/lib/workspace";
+import { defaultSettings, type BuddyAction } from "@/lib/workspace";
 
 export const Route = createFileRoute("/_authenticated/chat")({
   head: () => ({
@@ -209,31 +219,20 @@ function AssistantChatPage() {
   const profile = useQuery({
     queryKey: ["profile"],
     queryFn: async () => {
-      const r = await supabase.from("profiles").select("*").maybeSingle();
-      if (r.error) throw r.error;
-      return r.data;
+      const user = await waitForFirebaseAuth();
+      if (!user) return null;
+      return getUserProfile(user.uid);
     },
   });
 
   const workspace = useQuery({
     queryKey: ["workspace"],
-    queryFn: async () => {
-      const r = await supabase.from("workspace_settings").select("settings").maybeSingle();
-      if (r.error) throw r.error;
-      return settingsSchema.parse(r.data?.settings ?? defaultSettings);
-    },
+    queryFn: fetchWorkspaceSettings,
   });
 
   const topics = useQuery({
     queryKey: ["topics"],
-    queryFn: async () => {
-      const r = await supabase
-        .from("topics")
-        .select("id,title,updated_at")
-        .order("updated_at", { ascending: false });
-      if (r.error) throw r.error;
-      return r.data;
-    },
+    queryFn: () => fetchTopics(100),
   });
 
   const messages = useQuery({
@@ -241,29 +240,13 @@ function AssistantChatPage() {
     enabled: Boolean(topicId),
     queryFn: async () => {
       if (!topicId) return [];
-      const r = await supabase
-        .from("messages")
-        .select("id,role,content,created_at")
-        .eq("topic_id", topicId)
-        .order("created_at");
-      if (r.error) throw r.error;
-      return r.data as Msg[];
+      return (await fetchMessagesByTopic(topicId)) as Msg[];
     },
   });
 
   const mutation = useMutation({
     mutationFn: async (payload: { text: string; file?: ChatAttachment | undefined }) => {
-      const { data: sessData } = await supabase.auth.getSession();
-      let session = sessData.session;
-      if (
-        !session?.access_token ||
-        (session.expires_at && session.expires_at * 1000 - Date.now() < 60_000)
-      ) {
-        const refreshed = await supabase.auth.refreshSession().catch(() => null);
-        if (refreshed?.data?.session) {
-          session = refreshed.data.session;
-        }
-      }
+      const idToken = await getCurrentFirebaseIdToken();
 
       const bodyData = {
         text: payload.text,
@@ -275,14 +258,14 @@ function AssistantChatPage() {
       try {
         return await send({ data: bodyData });
       } catch (serverFnErr) {
-        if (!session?.access_token) {
+        if (!idToken) {
           throw serverFnErr;
         }
         const res = await fetch("/api/buddy-chat", {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
+            Authorization: `Bearer ${idToken}`,
           },
           body: JSON.stringify(bodyData),
         });
@@ -302,10 +285,14 @@ function AssistantChatPage() {
     },
     onSuccess: (r, payload) => {
       if (!r.ok) {
-        setChatError(r.error);
+        const cleanError = sanitizeUserErrorMessage(
+          r.error,
+          "BuddyX could not finish this answer. Your saved items are still available.",
+        );
+        setChatError(cleanError);
         setText((prev) => (prev.trim() ? prev : payload.text));
         if (payload.file && !attachment) setAttachment(payload.file);
-        toast.error(r.error);
+        toast.error(cleanError);
         return;
       }
       setChatError(null);
@@ -431,10 +418,10 @@ function AssistantChatPage() {
       void qc.invalidateQueries({ queryKey: ["flashcards"] });
     },
     onError: (err, payload) => {
-      const msg =
-        err instanceof Error && err.message.trim()
-          ? err.message
-          : "Could not reach BuddyX right now. Check connection and retry.";
+      const msg = sanitizeUserErrorMessage(
+        err,
+        "Could not reach BuddyX right now. Check connection and retry.",
+      );
       setChatError(msg);
       setText((prev) => (prev.trim() ? prev : payload.text));
       if (payload.file && !attachment) setAttachment(payload.file);
@@ -882,7 +869,7 @@ function AssistantChatPage() {
         const wavBase64 = encodePcm16WavBase64(samples, DEFAULT_VOICE_SAMPLE_RATE);
         const res = await transcribeAudioFn({ data: { audioBase64: wavBase64 } });
         if (!res.ok) {
-          toast.error(res.error || "Could not transcribe speech.");
+          toast.error(sanitizeUserErrorMessage(res.error, "Could not transcribe speech."));
           return;
         }
         const spoken = res.transcript.trim();
@@ -1018,21 +1005,23 @@ function AssistantChatPage() {
   }
 
   async function deleteMessage(id: string) {
-    const r = await supabase.from("messages").delete().eq("id", id);
-    if (r.error) toast.error("Could not delete message.");
-    else void qc.invalidateQueries({ queryKey: ["messages", topicId] });
+    try {
+      await removeMessage(id);
+      void qc.invalidateQueries({ queryKey: ["messages", topicId] });
+    } catch {
+      toast.error("Could not delete message.");
+    }
   }
 
   async function deleteTopic(id: string) {
-    await supabase.from("messages").delete().eq("topic_id", id);
-    const r = await supabase.from("topics").delete().eq("id", id);
-    if (r.error) {
+    try {
+      await removeTopic(id);
+      if (topicId === id) voiceCtx.startNewConversation();
+      void qc.invalidateQueries({ queryKey: ["topics"] });
+      toast.success("Conversation removed.");
+    } catch {
       toast.error("Could not delete conversation.");
-      return;
     }
-    if (topicId === id) voiceCtx.startNewConversation();
-    void qc.invalidateQueries({ queryKey: ["topics"] });
-    toast.success("Conversation removed.");
   }
 
   return (
@@ -1048,29 +1037,29 @@ function AssistantChatPage() {
           </h1>
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          <div className="inline-flex rounded-xl border bg-background/80 p-0.5">
+          <div className="inline-flex rounded-lg border border-border/70 bg-background/60 p-0.5">
             <Button
-              variant={view === "hub" ? "default" : "ghost"}
+              variant={view === "hub" ? "secondary" : "ghost"}
               size="sm"
-              className="h-7 rounded-lg px-2 text-xs sm:px-2.5"
+              className="h-7 rounded-md px-2 text-xs sm:px-2.5"
               onClick={() => setView("hub")}
             >
               <MessageSquare className="size-3.5" />
               {!device.isMobile && <span>Chat</span>}
             </Button>
             <Button
-              variant={view === "history" ? "default" : "ghost"}
+              variant={view === "history" ? "secondary" : "ghost"}
               size="sm"
-              className="h-7 rounded-lg px-2 text-xs sm:px-2.5"
+              className="h-7 rounded-md px-2 text-xs sm:px-2.5"
               onClick={() => setView("history")}
             >
               <History className="size-3.5" />
               {!device.isMobile && <span>History</span>}
             </Button>
             <Button
-              variant={view === "match" ? "default" : "ghost"}
+              variant={view === "match" ? "secondary" : "ghost"}
               size="sm"
-              className="h-7 rounded-lg px-2 text-xs sm:px-2.5"
+              className="h-7 rounded-md px-2 text-xs sm:px-2.5"
               onClick={() => setView("match")}
             >
               <Search className="size-3.5" />
@@ -1351,7 +1340,7 @@ function AssistantChatPage() {
             )}
             {pending && (
               <p className="flex items-center gap-2 text-xs text-muted-foreground">
-                <Sparkles className="size-3.5 animate-spin text-primary" /> BuddyX is thinking…
+                <Loader2 className="size-3.5 animate-spin text-primary" /> BuddyX is thinking…
               </p>
             )}
             {chatError && !pending && (
@@ -1441,7 +1430,11 @@ function AssistantChatPage() {
               className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/10 px-3 py-1.5 text-xs"
             >
               <span className="flex items-center gap-2 font-medium text-foreground">
-                <span className="size-2 animate-pulse rounded-full bg-primary" />
+                {transcribingMic ? (
+                  <Loader2 className="size-3.5 animate-spin text-primary" />
+                ) : (
+                  <Mic className="size-3.5 text-primary" />
+                )}
                 {transcribingMic
                   ? "Transcribing speech…"
                   : silenceCountdownMs !== null

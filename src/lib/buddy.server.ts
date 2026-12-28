@@ -6,9 +6,10 @@ import {
   type Part,
   type Tool,
 } from "@google/genai";
-import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
-import type { Database } from "@/integrations/supabase/types";
+import type { FirestoreCompatClient } from "./firestore-repo.server";
+import { FirestoreServerError } from "./firestore.server";
+import { redactSecretsForLog } from "./user-messages";
 import {
   cooldownDurationForError,
   extractErrorMessage,
@@ -79,7 +80,7 @@ export type ChatAttachment = {
   textContent?: string | undefined;
 };
 
-type DB = SupabaseClient<Database>;
+type DB = FirestoreCompatClient;
 
 const TRANSCRIBE_MODEL = "gemini-3.5-flash";
 
@@ -905,9 +906,7 @@ export async function runBuddy(
 ) {
   const ai = getGeminiClient();
   const [authRes, ...results] = await Promise.all([
-    options.viewerEmail !== undefined
-      ? Promise.resolve({ data: { user: { email: options.viewerEmail } } })
-      : db.auth.getUser().catch(() => ({ data: { user: null } })),
+    Promise.resolve({ data: { user: { email: options.viewerEmail ?? null } } }),
     db.from("profiles").select("name,nickname").eq("id", userId).maybeSingle(),
     db
       .from("memories")
@@ -2907,7 +2906,8 @@ export async function runVoiceTurn(
 export function friendlyError(error: unknown) {
   const message = extractErrorMessage(error);
   if (message.includes("GEMINI_API_KEY is missing")) {
-    return "BuddyX’s Gemini API key is not set yet. Check your server environment secrets.";
+    console.error("BuddyX AI configuration error: GEMINI_API_KEY is unset.");
+    return "BuddyX’s AI service is not configured yet. Please check your server setup.";
   }
   const hint =
     error &&
@@ -2916,11 +2916,26 @@ export function friendlyError(error: unknown) {
     typeof (error as { hint?: unknown }).hint === "string"
       ? (error as { hint: string }).hint
       : "";
-  const isSupabaseOrSessionError =
+  if (
+    error instanceof FirestoreServerError &&
+    (error.status === 401 ||
+      error.status === 403 ||
+      error.code === "UNAUTHENTICATED" ||
+      error.code === "PERMISSION_DENIED")
+  ) {
+    console.warn(
+      "Firestore permission/auth error:",
+      error.status,
+      error.code,
+      redactSecretsForLog(message),
+    );
+    return "Your session or database permissions expired. Please refresh or sign in again.";
+  }
+  const isDatabaseOrSessionError =
     /double check your api key/i.test(hint) ||
     /row-level security|pgrst|jwt expired|invalid jwt|authapierror/i.test(message);
-  if (isSupabaseOrSessionError) {
-    console.warn("Supabase session/key error:", message, hint);
+  if (isDatabaseOrSessionError) {
+    console.warn("Database session/config error:", redactSecretsForLog(message));
     return "Your session or database configuration expired. Please refresh or sign in again.";
   }
   const status = extractErrorStatus(error);
@@ -2931,16 +2946,17 @@ export function friendlyError(error: unknown) {
     message.includes("PERMISSION_DENIED") ||
     /api key expired|api key not valid/i.test(message)
   ) {
-    return "BuddyX’s Gemini API key was rejected. Please verify GEMINI_API_KEY in secrets.";
+    console.error("BuddyX AI authentication error:", status, redactSecretsForLog(message));
+    return "BuddyX’s API key was rejected. Please verify the AI service key in server settings.";
   }
   if (isRateLimitError(error)) {
-    console.warn("Gemini rate limit/quota error:", status, message);
+    console.warn("Gemini rate limit/quota error:", status, redactSecretsForLog(message));
     return "BuddyX is busy right now (quota or rate limit reached). Wait a moment and try again.";
   }
   if (status === 400) {
-    console.warn("Gemini request error (400):", message);
+    console.warn("Gemini request error (400):", redactSecretsForLog(message));
     return "That request could not be processed as phrased — please try rewording it.";
   }
-  console.error(error);
+  console.error("BuddyX unexpected server error:", status, redactSecretsForLog(error));
   return "BuddyX could not finish this answer. Your saved items are still available.";
 }

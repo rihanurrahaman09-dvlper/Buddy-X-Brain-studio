@@ -1,10 +1,10 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { requireFirebaseAuth } from "@/integrations/firebase/auth-middleware";
 import { semanticSearchWorkspace } from "./embeddings.server";
 
 export const smartSearchWorkspace = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireFirebaseAuth])
   .inputValidator((d) =>
     z
       .object({
@@ -21,7 +21,7 @@ export const smartSearchWorkspace = createServerFn({ method: "POST" })
       .parse(d),
   )
   .handler(async ({ data, context }) => {
-    const result = await semanticSearchWorkspace(context.supabase, context.userId, {
+    const result = await semanticSearchWorkspace(context.db, context.userId, {
       query: data.query,
       ...(data.attachment ? { attachment: data.attachment } : {}),
     });

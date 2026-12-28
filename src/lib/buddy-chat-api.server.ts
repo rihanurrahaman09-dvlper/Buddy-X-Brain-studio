@@ -1,6 +1,8 @@
-import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
-import type { Database } from "@/integrations/supabase/types";
+import { extractBearerToken, verifyFirebaseIdToken } from "./firebase-auth.server";
+import { createFirestoreCompatClient } from "./firestore-repo.server";
+import { createFirestoreServerClient } from "./firestore.server";
+import { firestoreIdSchema } from "./firestore-types";
 import { friendlyError, runBuddy, type ChatAttachment } from "./buddy.server";
 
 const chatBodySchema = z.object({
@@ -10,7 +12,7 @@ const chatBodySchema = z.object({
     .string()
     .nullable()
     .optional()
-    .transform((v) => (v && /^[0-9a-f-]{36}$/i.test(v) ? v : null)),
+    .transform((v) => (v && firestoreIdSchema.safeParse(v).success ? v : null)),
   attachment: z
     .object({
       name: z.string().min(1).max(200),
@@ -20,26 +22,6 @@ const chatBodySchema = z.object({
     })
     .optional(),
 });
-
-function resolveSupabaseConfig() {
-  const rawUrl =
-    process.env["SUPABASE_URL"] ||
-    process.env["VITE_SUPABASE_URL"] ||
-    import.meta.env?.["VITE_SUPABASE_URL"];
-  const rawKey =
-    process.env["VITE_SUPABASE_PUBLISHABLE_KEY"] ||
-    import.meta.env?.["VITE_SUPABASE_PUBLISHABLE_KEY"] ||
-    process.env["SUPABASE_PUBLISHABLE_KEY"];
-  const url =
-    rawUrl && !rawUrl.includes("lovable.cloud")
-      ? rawUrl
-      : "https://vgewvsifmenzgjklilib.supabase.co";
-  const key =
-    rawUrl && !rawUrl.includes("lovable.cloud") && rawKey
-      ? rawKey
-      : "sb_publishable_xzErg1NIVsxZInwJxz6xoQ_9QgZ-j60";
-  return { url, key };
-}
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -53,33 +35,15 @@ export async function handleBuddyChatHttpRequest(request: Request): Promise<Resp
     return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
   }
 
-  const authHeader = request.headers.get("authorization") ?? "";
-  if (!authHeader.startsWith("Bearer ")) {
+  const token = extractBearerToken(request.headers.get("authorization"));
+  if (!token) {
     return jsonResponse({ ok: false, error: "Please sign in again before chatting." }, 401);
   }
-  const token = authHeader.slice(7).trim();
-  if (!token || token.split(".").length !== 3) {
-    return jsonResponse({ ok: false, error: "Invalid session token. Please sign in again." }, 401);
-  }
 
-  const { url, key } = resolveSupabaseConfig();
-  const db = createClient<Database>(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: {
-      headers: { Authorization: `Bearer ${token}` },
-      fetch: (input, init) => {
-        const headers = new Headers(init?.headers);
-        headers.set("apikey", key);
-        if (headers.get("Authorization") === `Bearer ${key}` && key.startsWith("sb_")) {
-          headers.delete("Authorization");
-        }
-        return fetch(input, { ...init, headers });
-      },
-    },
-  });
-
-  const { data: userRes, error: authErr } = await db.auth.getUser(token);
-  if (authErr || !userRes.user) {
+  let verified;
+  try {
+    verified = await verifyFirebaseIdToken(token);
+  } catch {
     return jsonResponse({ ok: false, error: "Session expired — please sign in again." }, 401);
   }
 
@@ -101,15 +65,21 @@ export async function handleBuddyChatHttpRequest(request: Request): Promise<Resp
         }
       : undefined;
 
+    const firestore = createFirestoreServerClient({
+      uid: verified.uid,
+      idToken: token,
+    });
+    const db = createFirestoreCompatClient(firestore);
+
     const result = await runBuddy(
       db,
-      userRes.user.id,
+      verified.uid,
       body.text,
       body.tz,
       body.topicId ?? null,
       attachment,
       {
-        viewerEmail: userRes.user.email ?? undefined,
+        viewerEmail: verified.email ?? undefined,
       },
     );
     return jsonResponse({ ok: true, ...result }, 200);

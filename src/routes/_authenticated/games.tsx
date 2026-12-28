@@ -26,7 +26,7 @@ import { BuddyAvatar } from "@/components/BuddyAvatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useBuddyVoice } from "@/contexts/LiveVoiceContext";
-import { supabase } from "@/integrations/supabase/client";
+import { fetchWorkspaceSettings } from "@/lib/firestore-client";
 import { getAnimeCharacter } from "@/lib/anime-characters";
 import {
   C4_COLS,
@@ -64,7 +64,7 @@ import {
   type TicTacToeCell,
 } from "@/lib/buddy-games";
 import { speakWithBuddyVoice } from "@/lib/voice-tts";
-import { defaultSettings, settingsSchema } from "@/lib/workspace";
+import { defaultSettings } from "@/lib/workspace";
 
 type GameCategory = "all" | "strategy" | "brain" | "arcade";
 
@@ -221,11 +221,7 @@ function GamesPage() {
 
   const workspace = useQuery({
     queryKey: ["workspace"],
-    queryFn: async () => {
-      const r = await supabase.from("workspace_settings").select("settings").maybeSingle();
-      if (r.error) throw r.error;
-      return settingsSchema.parse(r.data?.settings ?? defaultSettings);
-    },
+    queryFn: fetchWorkspaceSettings,
   });
   const settings = workspace.data ?? defaultSettings;
 

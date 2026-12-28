@@ -8,7 +8,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { supabase } from "@/integrations/supabase/client";
+import { onAuthStateChanged } from "firebase/auth";
+import { getFirebaseAuth } from "@/lib/firebase";
+import { sanitizeUserErrorMessage } from "@/lib/user-messages";
+import { waitForFirebaseAuth } from "@/lib/firebase-auth";
 import type { FaceStorageAdapter, FaceStorageStatus } from "../adapters/FaceStorageAdapter";
 import { ElectronFaceStorageAdapter } from "../adapters/ElectronFaceStorageAdapter";
 import { selectDefaultStorageAdapter } from "../adapters/selectStorageAdapter";
@@ -226,7 +229,6 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
   const [peopleRecords, setPeopleRecords] = useState<PersonProfile[]>([]);
   const [greetings, setGreetings] = useState<GreetingEvent[]>([]);
   const [dismissedUnknownTrackIds, setDismissedUnknownTrackIds] = useState<string[]>([]);
-
   const [externalCameraActive, setExternalCameraActive] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -391,9 +393,7 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
         if (!active || userIdRef.current !== uid) return;
         hydratedUserIdRef.current = null;
         setStorageError(
-          err instanceof Error
-            ? err.message
-            : "Could not load saved face profiles from this browser.",
+          sanitizeUserErrorMessage(err, "Could not load saved face profiles from this browser."),
         );
       } finally {
         if (active) setStorageHydrated(true);
@@ -447,9 +447,9 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
 
     const syncSession = async () => {
       try {
-        const { data } = await supabase.auth.getSession();
+        const user = await waitForFirebaseAuth();
         if (!active) return;
-        const uid = data.session?.user?.id ?? null;
+        const uid = user?.uid ?? null;
         userIdRef.current = uid;
         setUserId(uid);
         setAuthValid(Boolean(uid));
@@ -467,34 +467,38 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
     };
     void syncSession();
 
-    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
-      const uid = session?.user?.id ?? null;
-      if (uid) {
-        const changedUser = userIdRef.current && userIdRef.current !== uid;
-        if (changedUser) {
+    let unsubscribe: (() => void) | null = null;
+    try {
+      unsubscribe = onAuthStateChanged(getFirebaseAuth(), (user) => {
+        const uid = user?.uid ?? null;
+        if (uid) {
+          const changedUser = userIdRef.current && userIdRef.current !== uid;
+          if (changedUser) {
+            clearSessionState();
+          }
+          userIdRef.current = uid;
+          setUserId(uid);
+          setAuthValid(true);
+          void hydrateForUser(uid);
+          return;
+        }
+
+        // Only wipe volatile state/camera preference when a previously active session ends.
+        if (userIdRef.current !== null) {
+          userIdRef.current = null;
+          setUserId(null);
+          setAuthValid(false);
           clearSessionState();
         }
-        userIdRef.current = uid;
-        setUserId(uid);
-        setAuthValid(true);
-        void hydrateForUser(uid);
-        return;
-      }
-
-      // Only wipe volatile state/camera preference on explicit sign-out or when a previously
-      // active session ends — never on a transient INITIAL_SESSION(null) during hydration.
-      if (event === "SIGNED_OUT" || userIdRef.current !== null) {
-        userIdRef.current = null;
-        setUserId(null);
-        setAuthValid(false);
-        clearSessionState();
-      }
+        setStorageHydrated(true);
+      });
+    } catch {
       setStorageHydrated(true);
-    });
+    }
 
     return () => {
       active = false;
-      sub?.subscription?.unsubscribe();
+      unsubscribe?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storage]);
@@ -791,9 +795,7 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
                           })
                           .catch((err) => {
                             setStorageError(
-                              err instanceof Error
-                                ? err.message
-                                : "Could not persist learned face sample.",
+                              sanitizeUserErrorMessage(err, "Could not save learned face sample."),
                             );
                             setStorageStatus(storage.getStorageStatus());
                           })
@@ -895,17 +897,19 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
     if (epochRef.current !== startEpoch) return false;
 
     if (!detStatus.detectorReady) {
+      const cleanDetectorErr = sanitizeUserErrorMessage(
+        detStatus.error,
+        "Face detector could not start in this browser.",
+      );
       setModelHealth({
         detector: "unavailable",
         landmarker: "unavailable",
         embedder: "idle",
-        detectorMessage:
-          detStatus.error ?? "MediaPipe FaceDetector failed to initialize in this environment.",
+        detectorMessage: cleanDetectorErr,
       });
       camera.reportError({
         code: "WASM_INIT_FAILED",
         message: "Camera detection unavailable: face detector failed to initialize.",
-        ...(detStatus.error ? { detail: detStatus.error } : {}),
       });
       return false;
     }
@@ -925,7 +929,10 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
           embedder: res.ok ? "ready" : "unavailable",
         };
         if (res.error) {
-          next.embedderMessage = res.error;
+          next.embedderMessage = sanitizeUserErrorMessage(
+            res.error,
+            "Face recognition model could not be loaded right now.",
+          );
         }
         return next;
       });
@@ -1024,8 +1031,10 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
           detector: "unavailable",
           landmarker: "unavailable",
           embedder: "idle",
-          detectorMessage:
-            detStatus.error ?? "Face detector failed to initialize in this environment.",
+          detectorMessage: sanitizeUserErrorMessage(
+            detStatus.error,
+            "Face detector could not start in this browser.",
+          ),
         });
         return;
       }
@@ -1044,7 +1053,10 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
             embedder: res.ok ? "ready" : "unavailable",
           };
           if (res.error) {
-            next.embedderMessage = res.error;
+            next.embedderMessage = sanitizeUserErrorMessage(
+              res.error,
+              "Face recognition model could not be loaded right now.",
+            );
           }
           return next;
         });
@@ -1249,7 +1261,7 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
         tracking.invalidateAllMatches();
         return { ok: true };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Could not save enrolled person.";
+        const msg = sanitizeUserErrorMessage(err, "Could not save enrolled person.");
         setStorageStatus(storage.getStorageStatus());
         setStorageError(msg);
         return {
@@ -1376,7 +1388,7 @@ export function VisionProvider({ children, storageAdapter }: VisionProviderProps
         }
         return { ok: true };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Could not save owner profile.";
+        const msg = sanitizeUserErrorMessage(err, "Could not save owner profile.");
         setStorageStatus(storage.getStorageStatus());
         setStorageError(msg);
         return {

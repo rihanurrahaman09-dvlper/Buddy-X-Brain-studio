@@ -1,7 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { requireFirebaseAuth } from "@/integrations/firebase/auth-middleware";
 import { runBuddy, runVoiceTurn, friendlyError, transcribeVoiceAudio } from "./buddy.server";
+import { firestoreIdSchema } from "./firestore-types";
 import { matchesWakePhrase } from "./wake-word";
 
 const attachmentSchema = z
@@ -14,7 +15,7 @@ const attachmentSchema = z
   .optional();
 
 export const sendToBuddy = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireFirebaseAuth])
   .inputValidator((d) =>
     z
       .object({
@@ -24,7 +25,7 @@ export const sendToBuddy = createServerFn({ method: "POST" })
           .string()
           .nullable()
           .optional()
-          .transform((v) => (v && /^[0-9a-f-]{36}$/i.test(v) ? v : null)),
+          .transform((v) => (v && firestoreIdSchema.safeParse(v).success ? v : null)),
         attachment: attachmentSchema,
       })
       .parse(d),
@@ -36,7 +37,7 @@ export const sendToBuddy = createServerFn({ method: "POST" })
       return {
         ok: true as const,
         ...(await runBuddy(
-          context.supabase,
+          context.db,
           context.userId,
           data.text,
           data.tz,
@@ -53,13 +54,16 @@ export const sendToBuddy = createServerFn({ method: "POST" })
   });
 
 export const sendVoiceTurn = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireFirebaseAuth])
   .inputValidator((d) =>
     z
       .object({
         audioBase64: z.string().min(44).max(2_200_000),
         tz: z.string().max(80),
-        topicId: z.string().uuid().nullable(),
+        topicId: z
+          .string()
+          .nullable()
+          .transform((v) => (v && firestoreIdSchema.safeParse(v).success ? v : null)),
         imageBase64: z.string().max(1_800_000).optional(),
       })
       .parse(d),
@@ -71,7 +75,7 @@ export const sendVoiceTurn = createServerFn({ method: "POST" })
       return {
         ok: true as const,
         ...(await runVoiceTurn(
-          context.supabase,
+          context.db,
           context.userId,
           data.audioBase64,
           data.tz,
@@ -86,7 +90,7 @@ export const sendVoiceTurn = createServerFn({ method: "POST" })
   });
 
 export const transcribeSpeechAudio = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireFirebaseAuth])
   .inputValidator((d) =>
     z
       .object({
@@ -104,7 +108,7 @@ export const transcribeSpeechAudio = createServerFn({ method: "POST" })
   });
 
 export const detectWakeWordAudio = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireFirebaseAuth])
   .inputValidator((d) =>
     z
       .object({

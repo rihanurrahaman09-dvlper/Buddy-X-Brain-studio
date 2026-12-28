@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { Award, Lock, Music, Palette, Sparkles, Undo2, UserCheck, Volume2 } from "lucide-react";
 import { toast } from "sonner";
+import { sanitizeUserErrorMessage } from "@/lib/user-messages";
 import { BuddyAvatar } from "@/components/BuddyAvatar";
 import { BuddyLogo } from "@/components/BuddyLogo";
 import { KokoroVoiceControls } from "@/components/KokoroVoiceControls";
@@ -12,7 +13,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useBuddyVoice } from "@/contexts/LiveVoiceContext";
-import { supabase } from "@/integrations/supabase/client";
+import { fetchWorkspaceSettings } from "@/lib/firestore-client";
+import { getCurrentFirebaseUser, waitForFirebaseAuth } from "@/lib/firebase-auth";
+import { getUserProfile, updateUserProfile } from "@/lib/firebase-profile";
 import { getAnimeCharacter, ANIME_CHARACTERS } from "@/lib/anime-characters";
 import { getUnlockedAccessories } from "@/lib/avatar-life";
 import { formatFounderLine } from "@/lib/founder";
@@ -23,7 +26,6 @@ import { normalizeWakePhrase } from "@/lib/wake-word";
 import { changeWorkspace } from "@/lib/workspace.functions";
 import {
   defaultSettings,
-  settingsSchema,
   type AvatarKind,
   type BotGender,
   type WorkspaceSettings,
@@ -42,19 +44,15 @@ function SettingsPage() {
   const profile = useQuery({
     queryKey: ["profile"],
     queryFn: async () => {
-      const r = await supabase.from("profiles").select("*").maybeSingle();
-      if (r.error) throw r.error;
-      return r.data;
+      const user = await waitForFirebaseAuth();
+      if (!user) return null;
+      return getUserProfile(user.uid);
     },
   });
 
   const workspace = useQuery({
     queryKey: ["workspace"],
-    queryFn: async () => {
-      const r = await supabase.from("workspace_settings").select("settings").maybeSingle();
-      if (r.error) throw r.error;
-      return settingsSchema.parse(r.data?.settings ?? defaultSettings);
-    },
+    queryFn: fetchWorkspaceSettings,
   });
 
   const settings = workspace.data ?? defaultSettings;
@@ -74,8 +72,16 @@ function SettingsPage() {
   const authUser = useQuery({
     queryKey: ["auth-user"],
     queryFn: async () => {
-      const r = await supabase.auth.getUser();
-      return r.data.user;
+      const user = await waitForFirebaseAuth();
+      if (!user) return null;
+      return {
+        id: user.uid,
+        uid: user.uid,
+        email: user.email,
+        emailVerified: user.emailVerified,
+        displayName: user.displayName,
+        photoURL: user.photoURL,
+      };
     },
   });
 
@@ -152,8 +158,12 @@ function SettingsPage() {
       await qc.invalidateQueries({ queryKey: ["workspace"] });
       toast.success("Preferences updated");
     } catch {
+      if (patch.theme) {
+        toast.info("Theme applied on this device. Could not sync to Firestore.");
+        return;
+      }
       qc.setQueryData(["workspace"], prev);
-      toast.error("Could not update preferences.");
+      toast.error("Could not save preferences to Firestore.");
     }
   }
 
@@ -161,12 +171,9 @@ function SettingsPage() {
     e.preventDefault();
     setBusy(true);
     try {
-      const { data } = await supabase.auth.getUser();
-      if (data.user) {
-        const r = await supabase
-          .from("profiles")
-          .upsert({ id: data.user.id, name: name.trim(), nickname: nickname.trim() });
-        if (r.error) throw r.error;
+      const user = getCurrentFirebaseUser();
+      if (user) {
+        await updateUserProfile(user.uid, { name: name.trim(), nickname: nickname.trim() });
       }
       const nextLang = preferredLanguage.trim();
       if (nextLang) {
@@ -190,8 +197,8 @@ function SettingsPage() {
       qc.setQueryData(["workspace"], next);
       await qc.invalidateQueries();
       toast.success("Profile & personal context saved!");
-    } catch {
-      toast.error("Could not save profile.");
+    } catch (error) {
+      toast.error(sanitizeUserErrorMessage(error, "Could not save profile."));
     } finally {
       setBusy(false);
     }

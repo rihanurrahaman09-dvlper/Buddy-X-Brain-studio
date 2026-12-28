@@ -1,5 +1,7 @@
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import type { Database } from "@/integrations/supabase/types";
+import { verifyFirebaseIdToken } from "./firebase-auth.server";
+import { createFirestoreCompatClient, type FirestoreCompatClient } from "./firestore-repo.server";
+import { firestoreIdSchema } from "./firestore-types";
+import { createFirestoreServerClient } from "./firestore.server";
 import { getUniversalRules } from "./universal-knowledge.server";
 import {
   parseTaggedMemory,
@@ -17,7 +19,7 @@ export type ActiveVoiceTurn = {
 
 export type VoiceSessionAuth = {
   contextJson: string;
-  db: SupabaseClient<Database>;
+  db: FirestoreCompatClient;
   userId: string;
   userEmail: string;
   botGender: BotGender;
@@ -33,45 +35,24 @@ export async function authorizeVoiceSession(
   token: string,
   options: { topicId?: string | null } = {},
 ): Promise<VoiceSessionAuth> {
-  const rawUrl =
-    process.env["SUPABASE_URL"] ||
-    process.env["VITE_SUPABASE_URL"] ||
-    import.meta.env?.["VITE_SUPABASE_URL"];
-  const rawKey =
-    process.env["SUPABASE_PUBLISHABLE_KEY"] ||
-    process.env["VITE_SUPABASE_PUBLISHABLE_KEY"] ||
-    import.meta.env?.["VITE_SUPABASE_PUBLISHABLE_KEY"];
-  const url =
-    rawUrl && !rawUrl.includes("lovable.cloud")
-      ? rawUrl
-      : "https://vgewvsifmenzgjklilib.supabase.co";
-  const key =
-    rawUrl && !rawUrl.includes("lovable.cloud") && rawKey
-      ? rawKey
-      : "sb_publishable_xzErg1NIVsxZInwJxz6xoQ_9QgZ-j60";
-  if (!url || !key) throw new Error("Voice account access is unavailable.");
-  const db = createClient<Database>(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: {
-      headers: { Authorization: `Bearer ${token}` },
-      fetch: (input, init) => {
-        const headers = new Headers(init?.headers);
-        headers.set("apikey", key);
-        if (headers.get("Authorization") === `Bearer ${key}` && key.startsWith("sb_")) {
-          headers.delete("Authorization");
-        }
-        return fetch(input, { ...init, headers });
-      },
-    },
+  if (!token || !token.trim()) {
+    throw new Error("Please sign in again before starting voice.");
+  }
+  const verified = await verifyFirebaseIdToken(token);
+  const userId = verified.uid;
+  const userEmail = verified.email ?? "";
+  const firestore = createFirestoreServerClient({
+    uid: userId,
+    idToken: token,
   });
-  const { data, error } = await db.auth.getUser(token);
-  if (error || !data.user) throw new Error("Please sign in again before starting voice.");
-  const userId = data.user.id;
-  const userEmail = data.user.email ?? "";
-  const requestedTopicId =
+  const db = createFirestoreCompatClient(firestore);
+
+  const rawTopicId =
     typeof options.topicId === "string" && options.topicId.trim().length > 0
       ? options.topicId.trim()
       : null;
+  const parsedTopicId = rawTopicId ? firestoreIdSchema.safeParse(rawTopicId) : null;
+  const requestedTopicId = parsedTopicId?.success ? parsedTopicId.data : null;
 
   const [profile, memories, reminders, tasks, ws, recentMsgs, activeTopicRow, activeTopicMsgs] =
     await Promise.all([
@@ -120,51 +101,58 @@ export async function authorizeVoiceSession(
             .limit(30)
         : Promise.resolve({ data: [], error: null }),
     ]);
-
   for (const result of [profile, memories, reminders, tasks, ws, recentMsgs]) {
     if (result.error) throw new Error("Could not read your assistant context.");
   }
 
-  const validTopicId = activeTopicRow?.data?.id ?? null;
-  const activeTopicTitle = activeTopicRow?.data?.title ?? null;
+  const validTopicId =
+    typeof activeTopicRow?.data?.["id"] === "string" ? activeTopicRow.data["id"] : null;
+  const activeTopicTitle =
+    typeof activeTopicRow?.data?.["title"] === "string" ? activeTopicRow.data["title"] : null;
   const activeTopicHistory: ActiveVoiceTurn[] = validTopicId
-    ? [...(activeTopicMsgs?.data ?? [])]
+    ? [...((activeTopicMsgs?.data ?? []) as Array<Record<string, unknown>>)]
         .reverse()
-        .filter((m): m is typeof m & { role: "user" | "assistant" } => {
-          return m.role === "user" || m.role === "assistant";
+        .filter((m): m is Record<string, unknown> & { role: "user" | "assistant" } => {
+          return m["role"] === "user" || m["role"] === "assistant";
         })
         .map((m) => ({
-          role: m.role,
-          text: m.content
+          role: m["role"],
+          text: String(m["content"] ?? "")
             .replace(/\n<!--actions:.*-->$/s, "")
             .trim()
             .slice(0, 500),
-          created_at: m.created_at,
+          created_at: typeof m["created_at"] === "string" ? m["created_at"] : undefined,
         }))
         .filter((m) => m.text.length > 0)
     : [];
 
-  const settings = settingsSchema.parse(ws.data?.settings ?? defaultSettings);
+  const settings = settingsSchema.parse(ws.data?.["settings"] ?? defaultSettings);
   const personalMemories = (memories.data ?? []).filter(
-    (m) => parseTaggedMemory(m.content).tag !== "UNIVERSAL",
+    (m: Record<string, unknown>) =>
+      parseTaggedMemory(String(m["content"] ?? "")).tag !== "UNIVERSAL",
   );
   const sharedUniversalRules = getUniversalRules();
   const mergedUniversalRules = Array.from(
     new Set([...sharedUniversalRules, ...settings.aiCalibration.universalRules]),
   ).slice(0, 30);
 
-  const crossChatRecent = (recentMsgs.data ?? [])
-    .filter((m) => !validTopicId || m.topic_id !== validTopicId)
+  const crossChatRecent = ((recentMsgs.data ?? []) as Array<Record<string, unknown>>)
+    .filter((m) => !validTopicId || m["topic_id"] !== validTopicId)
     .slice(0, 8)
     .reverse()
     .map((m) => ({
-      role: m.role,
-      text: m.content.replace(/\n<!--actions:.*-->$/s, "").slice(0, 220),
+      role: m["role"],
+      text: String(m["content"] ?? "")
+        .replace(/\n<!--actions:.*-->$/s, "")
+        .slice(0, 220),
     }));
 
   const contextJson = JSON.stringify({
-    name: profile.data?.nickname || profile.data?.name || "friend",
-    fullName: profile.data?.name || "friend",
+    name:
+      (profile.data?.["nickname"] as string | undefined) ||
+      (profile.data?.["name"] as string | undefined) ||
+      "friend",
+    fullName: (profile.data?.["name"] as string | undefined) || "friend",
     userInfo: settings.userInfo,
     aiCalibration: {
       ...settings.aiCalibration,
@@ -187,7 +175,9 @@ export async function authorizeVoiceSession(
     activeTopicId: validTopicId,
     activeTopicTitle,
     activeTopicHistory,
-    existingMemories: personalMemories.map((m) => m.content),
+    existingMemories: personalMemories.map((m: Record<string, unknown>) =>
+      String(m["content"] ?? ""),
+    ),
   };
 }
 
