@@ -1393,33 +1393,48 @@ export function bindLiveConnection(
                       };
                     } else if (call.name === "realtime_web_search") {
                       const a = z.object({ query: z.string().min(1).max(400) }).parse(args);
-                      const { isGoogleSearchOnCooldown, markGoogleSearchRateLimited } =
-                        await import("./gemini.server");
+                      const [
+                        {
+                          cooldownDurationForError,
+                          isGoogleSearchOnCooldown,
+                          isModelOnCooldown,
+                          markGoogleSearchRateLimited,
+                          markModelCooldown,
+                          withTimeout,
+                        },
+                        { CHAT_FALLBACK_MODEL, CHAT_HIGH_MODEL, CHAT_LOW_MODEL },
+                        { fetchRealtimeWebContext },
+                      ] = await Promise.all([
+                        import("./gemini.server"),
+                        import("./model-routing"),
+                        import("./realtime-web.server"),
+                      ]);
                       const ai = getGeminiClient();
                       let searchRes;
                       if (!isGoogleSearchOnCooldown()) {
-                        for (const model of ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]) {
+                        const candidates = [
+                          CHAT_HIGH_MODEL,
+                          CHAT_LOW_MODEL,
+                          CHAT_FALLBACK_MODEL,
+                        ].filter((m) => !isModelOnCooldown(m));
+                        for (const model of candidates) {
                           try {
-                            searchRes = await ai.models.generateContent({
-                              model,
-                              contents: `Today is ${todayLocal} (${tz}). Provide concise, factual real-time search findings with sources for: ${a.query}`,
-                              config: { tools: [{ googleSearch: {} }] },
-                            });
+                            searchRes = await withTimeout(
+                              ai.models.generateContent({
+                                model,
+                                contents: `Today is ${todayLocal} (${tz}). Provide concise, factual real-time search findings with sources for: ${a.query}`,
+                                config: { tools: [{ googleSearch: {} }] },
+                              }),
+                              9_000,
+                              `Live Google Search ${model}`,
+                            );
                             break;
                           } catch (err) {
                             if (isRateLimitError(err)) {
                               markGoogleSearchRateLimited();
                               break;
                             }
-                            const status = extractErrorStatus(err);
-                            if (!(
-                              status === 400 ||
-                              status === 403 ||
-                              status === 404 ||
-                              status === 503
-                            )) {
-                              throw err;
-                            }
+                            markModelCooldown(model, cooldownDurationForError(err));
                           }
                         }
                       }
@@ -1431,7 +1446,7 @@ export function bindLiveConnection(
                           (web): web is { uri: string; title?: string } =>
                             typeof web?.uri === "string" && /^https?:\/\//i.test(web.uri),
                         )
-                        .slice(0, 5);
+                        .slice(0, 6);
                       if (sources.length > 0 || searchRes?.text?.trim()) {
                         responsePayload = {
                           found: true,
@@ -1439,11 +1454,23 @@ export function bindLiveConnection(
                           sources: sources.slice(0, 8),
                         };
                       } else {
-                        responsePayload = {
-                          found: false,
-                          summary: "No live web search results were returned right now.",
-                          sources: [],
-                        };
+                        const liveFallback = await fetchRealtimeWebContext(a.query);
+                        if (liveFallback.found) {
+                          responsePayload = {
+                            found: true,
+                            summary: liveFallback.summary,
+                            sources: liveFallback.sources.slice(0, 8).map((s) => ({
+                              uri: s.url,
+                              title: s.title,
+                            })),
+                          };
+                        } else {
+                          responsePayload = {
+                            found: false,
+                            summary: "No live web search results were returned right now.",
+                            sources: [],
+                          };
+                        }
                       }
                     } else if (call.name === "update_user_profile") {
                       const a = z

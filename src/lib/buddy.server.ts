@@ -10,14 +10,19 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import type { Database } from "@/integrations/supabase/types";
 import {
+  cooldownDurationForError,
   extractErrorMessage,
   extractErrorStatus,
   getGeminiClient,
   isGoogleSearchOnCooldown,
+  isModelOnCooldown,
   isRateLimitError,
   markGoogleSearchRateLimited,
+  markModelCooldown,
   withGeminiRetry,
+  withTimeout,
 } from "./gemini.server";
+import { fetchRealtimeWebContext } from "./realtime-web.server";
 import { semanticSearchWorkspace } from "./embeddings.server";
 import { CO_FOUNDER_NAME, FOUNDER_NAME, isCreatorAccount } from "./founder";
 import { classifyLearningScope } from "./knowledge-scope";
@@ -76,7 +81,7 @@ export type ChatAttachment = {
 
 type DB = SupabaseClient<Database>;
 
-const TRANSCRIBE_MODEL = "gemini-3.5-flash-lite";
+const TRANSCRIBE_MODEL = "gemini-3.5-flash";
 
 const buddyDeclarations: FunctionDeclaration[] = [
   {
@@ -824,17 +829,18 @@ const buddyDeclarations: FunctionDeclaration[] = [
 const functionTools: Tool[] = [{ functionDeclarations: buddyDeclarations }];
 const searchTools: Tool[] = [{ googleSearch: {} }, { functionDeclarations: buddyDeclarations }];
 
-function isModelAccessFallback(error: unknown): boolean {
-  const status = extractErrorStatus(error);
+function isFatalGeminiKeyError(error: unknown): boolean {
   const message = extractErrorMessage(error);
   return (
-    isRateLimitError(error) ||
-    status === 400 ||
-    status === 403 ||
-    status === 404 ||
-    status === 503 ||
-    /not found|permission|quota|unsupported|billing|tool|server/i.test(message)
+    message.includes("GEMINI_API_KEY is missing") ||
+    message.includes("API_KEY_INVALID") ||
+    /api key expired|api key not valid/i.test(message)
   );
+}
+
+function isModelAccessFallback(error: unknown): boolean {
+  if (isFatalGeminiKeyError(error)) return false;
+  return true;
 }
 
 function sanitizeContentsForFunctionOnly(items: Content[]): Content[] {
@@ -949,7 +955,11 @@ export async function runBuddy(
       .order("created_at", { ascending: false })
       .limit(16),
   ]);
-  for (const result of results) if (result.error) throw result.error;
+  for (const result of results) {
+    if (result.error) {
+      console.warn("Non-fatal workspace context read error:", result.error.message);
+    }
+  }
   const userEmail = authRes.data?.user?.email ?? options.viewerEmail ?? "";
   const [
     profileR,
@@ -1165,15 +1175,48 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
   let twoStepFallbackNeeded = false;
   let lastNewsResult: GlobalNewsResult | null = null;
 
+  const healthyFirst = [
+    ...modelChain.filter((m) => !isModelOnCooldown(m)),
+    ...modelChain.filter((m) => isModelOnCooldown(m)),
+  ];
+  const activeModelChain = healthyFirst;
+  let liveWebPrefetch: { summary: string; sources: Array<{ title: string; url: string }> } | null =
+    null;
+
+  // If the user asks a real-time question and Google Search grounding is on cooldown,
+  // proactively fetch zero-key live web context (Google News RSS + DuckDuckGo + Wikipedia).
+  if (wantsWebSearch && isGoogleSearchOnCooldown()) {
+    const liveWeb = await fetchRealtimeWebContext(text);
+    if (liveWeb.found) {
+      liveWebPrefetch = {
+        summary: liveWeb.summary,
+        sources: liveWeb.sources.map((s) => ({ title: s.title, url: s.url })),
+      };
+      for (const s of liveWeb.sources.slice(0, 6)) {
+        if (safeMediaUrl(s.url)) groundingLinks.set(s.url, s.title || s.source);
+      }
+    }
+  }
+
+  const instructionsWithLiveWeb = liveWebPrefetch
+    ? `${effectiveInstructions}\n\nREAL-TIME LIVE WEB CONTEXT (fetched right now on ${todayLocal}):\n${liveWebPrefetch.summary}\nUse these live facts accurately and cite relevant sources as markdown links.`
+    : effectiveInstructions;
+
+  let toolLoopFailed = false;
   for (let step = 0; step < 8; step++) {
     let response;
     let lastAttemptError: unknown = null;
 
-    while (chainIndex < modelChain.length) {
-      const candidateModel = modelChain[chainIndex] ?? CHAT_LOW_MODEL;
+    while (chainIndex < activeModelChain.length) {
+      const candidateModel = activeModelChain[chainIndex] ?? CHAT_LOW_MODEL;
       const isLightweight =
-        candidateModel === CHAT_LOW_MODEL || candidateModel === CHAT_FALLBACK_MODEL;
-      const useSearch = allowSearch && candidateModel === CHAT_HIGH_MODEL;
+        candidateModel === CHAT_LOW_MODEL ||
+        candidateModel === CHAT_FALLBACK_MODEL ||
+        candidateModel.includes("flash-lite");
+      const useSearch =
+        allowSearch &&
+        !isGoogleSearchOnCooldown() &&
+        (candidateModel === CHAT_HIGH_MODEL || candidateModel === CHAT_LOW_MODEL);
       const requestTools = useSearch ? searchTools : functionTools;
       const toolConfig = useSearch ? { includeServerSideToolInvocations: true } : undefined;
       const thinkingConfig = isLightweight ? undefined : { thinkingLevel: ThinkingLevel.LOW };
@@ -1182,43 +1225,58 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
       try {
         response = await withGeminiRetry(
           () =>
-            ai.models.generateContent({
-              model: candidateModel,
-              contents: reqContents,
-              config: {
-                systemInstruction: effectiveInstructions,
-                tools: requestTools,
-                ...(toolConfig ? { toolConfig } : {}),
-                ...(thinkingConfig ? { thinkingConfig } : {}),
-              },
-            }),
-          { maxRetries: useSearch ? 0 : 1, baseDelayMs: 220 },
+            withTimeout(
+              ai.models.generateContent({
+                model: candidateModel,
+                contents: reqContents,
+                config: {
+                  systemInstruction: instructionsWithLiveWeb,
+                  tools: requestTools,
+                  ...(toolConfig ? { toolConfig } : {}),
+                  ...(thinkingConfig ? { thinkingConfig } : {}),
+                },
+              }),
+              useSearch ? 10_000 : 14_000,
+              `Gemini ${candidateModel}`,
+            ),
+          { maxRetries: 0, baseDelayMs: 200 },
         );
         break;
       } catch (error) {
         lastAttemptError = error;
-        if (useSearch && isModelAccessFallback(error)) {
+        if (isFatalGeminiKeyError(error)) {
+          throw error;
+        }
+        if (useSearch) {
           if (isRateLimitError(error)) {
             markGoogleSearchRateLimited();
           }
           allowSearch = false;
-          twoStepFallbackNeeded = wantsWebSearch && !isGoogleSearchOnCooldown();
+          twoStepFallbackNeeded = wantsWebSearch;
           continue;
         }
-        if (isRateLimitError(error) || isModelAccessFallback(error)) {
-          if (wantsWebSearch) {
-            allowSearch = false;
-            twoStepFallbackNeeded = !isGoogleSearchOnCooldown();
-          }
-          chainIndex++;
-          continue;
+        markModelCooldown(candidateModel, cooldownDurationForError(error));
+        console.warn(
+          `BuddyX model fallback from ${candidateModel}:`,
+          extractErrorStatus(error),
+          extractErrorMessage(error).slice(0, 140),
+        );
+        if (wantsWebSearch) {
+          allowSearch = false;
+          twoStepFallbackNeeded = true;
         }
-        throw error;
+        chainIndex++;
       }
     }
 
     if (!response) {
-      throw lastAttemptError ?? new Error("All BuddyX AI models are currently busy.");
+      toolLoopFailed = true;
+      console.warn(
+        "All tool-enabled BuddyX model attempts failed, attempting plain-text fallback:",
+        extractErrorStatus(lastAttemptError),
+        extractErrorMessage(lastAttemptError).slice(0, 160),
+      );
+      break;
     }
 
     for (const chunk of response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? []) {
@@ -1639,22 +1697,28 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
           const a = z.object({ query: z.string().min(1).max(400) }).parse(args);
           let searchRes;
           if (!isGoogleSearchOnCooldown()) {
-            const runSearchModel = (model: string) =>
-              ai.models.generateContent({
-                model,
-                contents: `Today is ${todayLocal} (${tz}). Provide concise, factual real-time search findings with dates/numbers and sources for: ${a.query}`,
-                config: { tools: [{ googleSearch: {} }] },
-              });
-            for (const searchModel of [CHAT_HIGH_MODEL, CHAT_LOW_MODEL]) {
+            const searchModels = [CHAT_HIGH_MODEL, CHAT_LOW_MODEL, CHAT_FALLBACK_MODEL].filter(
+              (m) => !isModelOnCooldown(m),
+            );
+            for (const searchModel of searchModels) {
               try {
-                searchRes = await runSearchModel(searchModel);
+                searchRes = await withTimeout(
+                  ai.models.generateContent({
+                    model: searchModel,
+                    contents: `Today is ${todayLocal} (${tz}). Provide concise, factual real-time search findings with dates/numbers and sources for: ${a.query}`,
+                    config: { tools: [{ googleSearch: {} }] },
+                  }),
+                  9_000,
+                  `Google Search ${searchModel}`,
+                );
                 break;
               } catch (err) {
                 if (isRateLimitError(err)) {
                   markGoogleSearchRateLimited();
                   break;
                 }
-                if (!isModelAccessFallback(err)) throw err;
+                if (isFatalGeminiKeyError(err)) throw err;
+                markModelCooldown(searchModel, cooldownDurationForError(err));
               }
             }
           }
@@ -1665,7 +1729,7 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
               (web): web is { uri: string; title?: string } =>
                 typeof web?.uri === "string" && Boolean(safeMediaUrl(web.uri)),
             )
-            .slice(0, 5);
+            .slice(0, 6);
           if (sources.length > 0 || searchRes?.text?.trim()) {
             for (const src of sources.slice(0, 8)) {
               groundingLinks.set(src.uri, src.title || src.uri);
@@ -1676,11 +1740,29 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
               sources: sources.slice(0, 8),
             };
           } else {
-            result = {
-              found: false,
-              summary: "No live web search results were returned right now.",
-              sources: [],
-            };
+            // Zero-key real-time fallback: Google News RSS + DuckDuckGo Instant Answer + Wikipedia
+            const liveFallback = await fetchRealtimeWebContext(a.query);
+            if (liveFallback.found) {
+              for (const src of liveFallback.sources.slice(0, 6)) {
+                if (safeMediaUrl(src.url)) {
+                  groundingLinks.set(src.url, src.title || src.source);
+                }
+              }
+              result = {
+                found: true,
+                summary: liveFallback.summary,
+                sources: liveFallback.sources.slice(0, 8).map((s) => ({
+                  uri: s.url,
+                  title: s.title,
+                })),
+              };
+            } else {
+              result = {
+                found: false,
+                summary: "No live web search results were returned right now.",
+                sources: [],
+              };
+            }
           }
         } else if (call.name === "update_user_profile") {
           const a = z
@@ -2435,6 +2517,25 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
     ].includes(a.kind),
   );
   if (
+    (twoStepFallbackNeeded || toolLoopFailed) &&
+    wantsWebSearch &&
+    !hasPureLocalWorkspaceAction &&
+    groundingLinks.size === 0 &&
+    !liveWebPrefetch
+  ) {
+    const liveWeb = await fetchRealtimeWebContext(text);
+    if (liveWeb.found) {
+      liveWebPrefetch = {
+        summary: liveWeb.summary,
+        sources: liveWeb.sources.map((s) => ({ title: s.title, url: s.url })),
+      };
+      for (const s of liveWeb.sources.slice(0, 6)) {
+        if (safeMediaUrl(s.url)) groundingLinks.set(s.url, s.title || s.source);
+      }
+    }
+  }
+
+  if (
     twoStepFallbackNeeded &&
     wantsWebSearch &&
     !hasPureLocalWorkspaceAction &&
@@ -2449,14 +2550,18 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
       : "";
     const groundedPrompt = `User question (${todayLocal}, timezone ${tz}): ${text}${rssContext}\n\nProvide an accurate, verified real-time answer. If news headlines exist above, keep them grouped cleanly by Source/Region with exact timestamps and clickable links, and enrich with live web facts.`;
     try {
-      const grounded = await ai.models.generateContent({
-        model: CHAT_LOW_MODEL,
-        contents: groundedPrompt,
-        config: {
-          systemInstruction: instructions,
-          tools: [{ googleSearch: {} }],
-        },
-      });
+      const grounded = await withTimeout(
+        ai.models.generateContent({
+          model: CHAT_LOW_MODEL,
+          contents: groundedPrompt,
+          config: {
+            systemInstruction: instructionsWithLiveWeb,
+            tools: [{ googleSearch: {} }],
+          },
+        }),
+        9000,
+        "Grounded search",
+      );
       for (const chunk of grounded.candidates?.[0]?.groundingMetadata?.groundingChunks ?? []) {
         const uri = chunk.web?.uri;
         if (uri && safeMediaUrl(uri)) {
@@ -2475,18 +2580,42 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
   }
 
   if (!reply.trim() && contents.length > 0) {
-    for (const synthModel of [CHAT_LOW_MODEL, CHAT_FALLBACK_MODEL]) {
+    const synthInstructions = liveWebPrefetch
+      ? `${instructions}\n\nREAL-TIME LIVE WEB CONTEXT (fetched right now on ${todayLocal}):\n${liveWebPrefetch.summary}\nAnswer directly and accurately using these live facts, citing relevant sources as markdown links.`
+      : instructions;
+    const synthChain = Array.from(
+      new Set([
+        ...activeModelChain.filter((m) => !isModelOnCooldown(m)),
+        CHAT_LOW_MODEL,
+        CHAT_HIGH_MODEL,
+        CHAT_FALLBACK_MODEL,
+        "gemini-4-hydrogen",
+      ]),
+    );
+    let lastSynthErr: unknown = null;
+    for (const synthModel of synthChain) {
       try {
-        const synth = await ai.models.generateContent({
-          model: synthModel,
-          contents: sanitizeContentsForFunctionOnly(contents),
-          config: { systemInstruction: instructions },
-        });
+        const synth = await withTimeout(
+          ai.models.generateContent({
+            model: synthModel,
+            contents: sanitizeContentsForFunctionOnly(contents),
+            config: { systemInstruction: synthInstructions },
+          }),
+          14_000,
+          `Gemini synthesis ${synthModel}`,
+        );
         reply = synth.text?.trim() ?? "";
         if (reply) break;
-      } catch {
-        // Try next fallback synthesis model
+      } catch (err) {
+        lastSynthErr = err;
+        if (isFatalGeminiKeyError(err)) throw err;
+        markModelCooldown(synthModel, cooldownDurationForError(err));
       }
+    }
+    if (!reply.trim() && liveWebPrefetch?.summary) {
+      reply = `Here is the latest real-time information I found for you:\n\n${liveWebPrefetch.summary}`;
+    } else if (!reply.trim() && toolLoopFailed && lastSynthErr) {
+      throw lastSynthErr;
     }
   }
 
@@ -2519,37 +2648,44 @@ Saved library: ${JSON.stringify(compactLibrary)}`;
   ) {
     const extractAndPersistAutoMemory = async () => {
       const existingList = (memoriesR.data ?? []).map((m) => m.content);
-      const extractionRes = await ai.models.generateContent({
-        model: CHAT_LOW_MODEL,
-        contents: `User message: ${text.slice(0, 1200)}\nAssistant reply: ${reply.slice(0, 600)}\nExisting profile: name=${profile?.name ?? ""}, class=${currentSettings.userInfo.className}, school=${currentSettings.userInfo.school}, goals=${currentSettings.userInfo.goals}, language=${currentSettings.userInfo.preferredLanguage}\nAlready stored memories (DO NOT repeat or paraphrase any of these): ${JSON.stringify(existingList.slice(0, 15))}`,
-        config: {
-          systemInstruction:
-            "Proactively and automatically extract ANYTHING worth remembering about this user without waiting for them to say 'remember': (1) self-stated personal profile updates (name, nickname, className, school, goals, preferredLanguage), (2) up to 3 durableMemories — ANY lasting fact, preference, favorite, family/friend name, location, job, habit, project, schedule, plan, deadline, or instruction the user reveals or implies they want remembered, (3) up to 2 user-specific study/exam/subject strengths or weaknesses (studyInsights), (4) up to 1 concrete user personal advice/do-or-dont (adviceRule), (5) up to 1 cross-chat personal commitment (chatTakeaway), and (6) ONLY if the user taught a strictly non-personal general AI assistant behavioral principle helpful for EVERY user, put it in universalRule. NEVER extract generic trivia, news headlines, weather, or duplicates of Existing profile/memories. Return null/[] when nothing applies.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING, nullable: true },
-              nickname: { type: Type.STRING, nullable: true },
-              className: { type: Type.STRING, nullable: true },
-              school: { type: Type.STRING, nullable: true },
-              goals: { type: Type.STRING, nullable: true },
-              preferredLanguage: { type: Type.STRING, nullable: true },
-              durableMemories: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+      const extractModel =
+        [CHAT_LOW_MODEL, CHAT_FALLBACK_MODEL, CHAT_HIGH_MODEL].find((m) => !isModelOnCooldown(m)) ??
+        CHAT_LOW_MODEL;
+      const extractionRes = await withTimeout(
+        ai.models.generateContent({
+          model: extractModel,
+          contents: `User message: ${text.slice(0, 1200)}\nAssistant reply: ${reply.slice(0, 600)}\nExisting profile: name=${profile?.name ?? ""}, class=${currentSettings.userInfo.className}, school=${currentSettings.userInfo.school}, goals=${currentSettings.userInfo.goals}, language=${currentSettings.userInfo.preferredLanguage}\nAlready stored memories (DO NOT repeat or paraphrase any of these): ${JSON.stringify(existingList.slice(0, 15))}`,
+          config: {
+            systemInstruction:
+              "Proactively and automatically extract ANYTHING worth remembering about this user without waiting for them to say 'remember': (1) self-stated personal profile updates (name, nickname, className, school, goals, preferredLanguage), (2) up to 3 durableMemories — ANY lasting fact, preference, favorite, family/friend name, location, job, habit, project, schedule, plan, deadline, or instruction the user reveals or implies they want remembered, (3) up to 2 user-specific study/exam/subject strengths or weaknesses (studyInsights), (4) up to 1 concrete user personal advice/do-or-dont (adviceRule), (5) up to 1 cross-chat personal commitment (chatTakeaway), and (6) ONLY if the user taught a strictly non-personal general AI assistant behavioral principle helpful for EVERY user, put it in universalRule. NEVER extract generic trivia, news headlines, weather, or duplicates of Existing profile/memories. Return null/[] when nothing applies.",
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING, nullable: true },
+                nickname: { type: Type.STRING, nullable: true },
+                className: { type: Type.STRING, nullable: true },
+                school: { type: Type.STRING, nullable: true },
+                goals: { type: Type.STRING, nullable: true },
+                preferredLanguage: { type: Type.STRING, nullable: true },
+                durableMemories: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                studyInsights: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                adviceRule: { type: Type.STRING, nullable: true },
+                chatTakeaway: { type: Type.STRING, nullable: true },
+                universalRule: { type: Type.STRING, nullable: true },
               },
-              studyInsights: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              adviceRule: { type: Type.STRING, nullable: true },
-              chatTakeaway: { type: Type.STRING, nullable: true },
-              universalRule: { type: Type.STRING, nullable: true },
             },
           },
-        },
-      });
+        }),
+        12_000,
+        "Auto memory",
+      );
       const extracted = JSON.parse(extractionRes.text || "{}") as {
         name?: string | null;
         nickname?: string | null;
@@ -2703,15 +2839,21 @@ export async function transcribeVoiceAudio(
 
   let response;
   let lastErr: unknown;
-  for (const model of [TRANSCRIBE_MODEL, CHAT_LOW_MODEL, CHAT_FALLBACK_MODEL]) {
+  for (const model of Array.from(
+    new Set([TRANSCRIBE_MODEL, CHAT_LOW_MODEL, CHAT_FALLBACK_MODEL, CHAT_HIGH_MODEL]),
+  )) {
     try {
       response = await withGeminiRetry(
         () =>
-          ai.models.generateContent({
-            model,
-            contents: { parts: [audioPart, promptPart] },
-          }),
-        { maxRetries: 1, baseDelayMs: 300 },
+          withTimeout(
+            ai.models.generateContent({
+              model,
+              contents: { parts: [audioPart, promptPart] },
+            }),
+            12_000,
+            `Transcribe ${model}`,
+          ),
+        { maxRetries: 0, baseDelayMs: 250 },
       );
       break;
     } catch (err) {
